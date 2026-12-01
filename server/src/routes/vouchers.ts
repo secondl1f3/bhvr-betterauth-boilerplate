@@ -5,6 +5,7 @@ import { vouchers, bookings, clients, bookingItems, muthowifVouchers, muthowifBo
 import { requireAdmin } from '../middleware/auth';
 import { generateVoucherNumber, generateVoucherPDF, generateQRCode, uploadToMinio } from '../utils/pdf';
 import type { NewVoucher } from '../db/schema';
+import { notificationService } from '../services/NotificationService';
 
 const voucherRoutes = new Hono();
 
@@ -102,6 +103,7 @@ voucherRoutes.post('/:bookingId/generate', requireAdmin, async (c) => {
         paymentStatus: bookings.paymentStatus,
         bookingStatus: bookings.bookingStatus,
         hotelConfirmationNo: bookings.hotelConfirmationNo,
+        source: bookings.source,
         mealPlan: bookings.mealPlan,
         meta: bookings.meta,
         customLaRequestId: bookings.customLaRequestId,
@@ -209,6 +211,8 @@ voucherRoutes.post('/:bookingId/generate', requireAdmin, async (c) => {
       guestName: resolvedGuestName,
       qrUrl: qrData,
       pdfUrl: null,
+      sentAt: null,
+      sentBy: null,
       createdAt: new Date(),
     };
 
@@ -225,6 +229,7 @@ voucherRoutes.post('/:bookingId/generate', requireAdmin, async (c) => {
       paymentStatus: bookingData.paymentStatus,
       bookingStatus: bookingData.bookingStatus,
       hotelConfirmationNo: bookingData.hotelConfirmationNo,
+      source: bookingData.source || null,
       mealPlan: bookingData.mealPlan,
       meta: bookingData.meta,
       customLaRequestId: bookingData.customLaRequestId,
@@ -278,11 +283,39 @@ voucherRoutes.post('/:bookingId/generate', requireAdmin, async (c) => {
       .values(newVoucher)
       .returning();
 
+    // Automatically email voucher PDF (attachment + download link) to guest/client
+    let emailNotification: { status: string; recipient?: string; errorMessage?: string } | null = null;
+    try {
+      const dispatch = await notificationService.sendVoucher({
+        bookingId,
+        voucherId: insertedVoucher?.id,
+        voucherNumber,
+        channels: ['email'],
+        forceResend: true,
+        pdfBuffer,
+      });
+      const emailRes = dispatch.results.find((r) => r.channel === 'email');
+      if (emailRes) {
+        emailNotification = {
+          status: emailRes.status,
+          recipient: emailRes.recipient,
+          errorMessage: emailRes.errorMessage,
+        };
+      }
+    } catch (emailErr: any) {
+      console.error('[Voucher] Auto-send voucher email failed (non-blocking):', emailErr);
+      emailNotification = {
+        status: 'failed',
+        errorMessage: emailErr?.message || 'Gagal mengirim email voucher',
+      };
+    }
+
     return c.json({
       success: true,
       data: insertedVoucher,
       message: 'Voucher generated successfully',
-      downloadUrl: `/api/vouchers/by-number/${voucherNumber}`
+      downloadUrl: `/api/vouchers/by-number/${voucherNumber}`,
+      emailNotification,
     }, 201);
   } catch (error) {
     console.error('Error generating voucher:', error);
@@ -433,4 +466,48 @@ voucherRoutes.post('/hotel/:bookingId/generate', async (c) => {
   }
 });
 
+// POST /api/vouchers/:bookingId/send - Explicitly send voucher to client via Email and/or WhatsApp
+voucherRoutes.post('/:bookingId/send', requireAdmin, async (c) => {
+  try {
+    const bookingIdParam = c.req.param('bookingId');
+    const bookingId = parseInt(bookingIdParam, 10);
+    if (isNaN(bookingId)) {
+      return c.json({ error: 'Invalid booking ID' }, 400);
+    }
+
+    const body = await c.req.json().catch(() => ({}));
+    const { channels, forceResend, email, updateClientEmail } = body;
+    const overrideEmail = typeof email === 'string' && email.trim() ? email.trim() : undefined;
+
+    if (updateClientEmail && overrideEmail && overrideEmail.includes('@')) {
+      try {
+        const bRows = await db.select({ clientId: bookings.clientId }).from(bookings).where(eq(bookings.id, bookingId)).limit(1);
+        const clientId = bRows[0]?.clientId;
+        if (clientId) {
+          await db.update(clients).set({ email: overrideEmail, updatedAt: new Date() }).where(eq(clients.id, clientId));
+        }
+      } catch (updateErr) {
+        console.warn('[Voucher Send] Could not persist client email update:', updateErr);
+      }
+    }
+
+    const result = await notificationService.sendVoucher({
+      bookingId,
+      channels: channels && channels.length > 0 ? channels : ['email', 'whatsapp'],
+      forceResend: Boolean(forceResend),
+      overrideEmail,
+    });
+
+    return c.json({
+      success: true,
+      data: result,
+      message: 'Voucher dispatch completed',
+    });
+  } catch (error: any) {
+    console.error('Error sending voucher:', error);
+    return c.json({ error: error?.message || 'Failed to send voucher' }, 500);
+  }
+});
+
 export default voucherRoutes;
+

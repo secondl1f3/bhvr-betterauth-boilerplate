@@ -65,7 +65,7 @@ export const customLaRequestStatusEnum = pgEnum('custom_la_request_status', ['pe
 export const invoiceStatusEnum = pgEnum('invoice_status', ['draft', 'sent', 'partially_paid', 'paid', 'overdue', 'cancelled']);
 export const mealPlanEnum = pgEnum('meal_plan', ['Breakfast', 'Half Board', 'Full Board', 'Room Only']);
 // Service Orders enums (new products: Visa Umrah, Siskopatuh)
-export const serviceOrderProductEnum = pgEnum('service_order_product', ['visa_umrah', 'siskopatuh']);
+export const serviceOrderProductEnum = pgEnum('service_order_product', ['visa_umrah', 'siskopatuh', 'visa_siskopatuh']);
 export const serviceOrderStatusEnum = pgEnum('service_order_status', ['draft', 'submitted', 'paid', 'cancelled']);
 
 // Master Services Enum
@@ -140,6 +140,7 @@ export const bookings = pgTable('bookings', {
   paymentStatus: paymentStatusEnum('payment_status').default('unpaid').notNull(),
   bookingStatus: bookingStatusEnum('booking_status').default('pending').notNull(),
   hotelConfirmationNo: varchar('hotel_confirmation_no', { length: 100 }),
+  source: varchar('source', { length: 255 }), // Sumber pemesanan hotel (free text e.g. Agoda, Expedia, Direct Hotel, etc.)
   customLaRequestId: integer('custom_la_request_id').references(() => customLaRequests.id, { onDelete: 'set null' }), // Added for LA integration
   meta: jsonb('meta'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -183,6 +184,12 @@ export const invoices = pgTable('invoices', {
   dueDate: timestamp('due_date').notNull(),
   status: invoiceStatusEnum('status').default('draft').notNull(),
   pdfUrl: text('pdf_url'),
+  // Exchange rate snapshot — frozen at invoice creation time
+  exchangeRate: decimal('exchange_rate', { precision: 15, scale: 4 }),
+  exchangeRateSource: varchar('exchange_rate_source', { length: 50 }),
+  exchangeRateType: varchar('exchange_rate_type', { length: 50 }),
+  exchangeRateSourceUpdatedAt: timestamp('exchange_rate_source_updated_at'),
+  convertedAmountIdr: decimal('converted_amount_idr', { precision: 15, scale: 0 }),
 });
 
 // Vouchers table
@@ -193,6 +200,8 @@ export const vouchers = pgTable('vouchers', {
   guestName: varchar('guest_name', { length: 255 }).notNull(),
   qrUrl: text('qr_url'),
   pdfUrl: text('pdf_url'),
+  sentAt: timestamp('sent_at'),
+  sentBy: text('sent_by'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -756,14 +765,59 @@ export const manualInvoices = pgTable('manual_invoices', {
   dueDate: timestamp('due_date').notNull(),
   status: invoiceStatusEnum('status').default('draft').notNull(),
   items: jsonb('items').notNull(), // Array of { description: string, quantity: number, unitPrice: number, subtotal: number, notes?: string }
+  paymentTerms: jsonb('payment_terms'), // Array of { termNumber: number, label: string, percentage: number, amount: number, dueDate: string, notes?: string }
   notes: text('notes'),
   pdfUrl: text('pdf_url'),
+  meta: jsonb('meta'), // For merged invoices: { isMerged: true, sourceInvoices: [...], mergedAt, exchangeRates }
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export type ManualInvoice = typeof manualInvoices.$inferSelect;
 export type NewManualInvoice = typeof manualInvoices.$inferInsert;
+
+// Manual Invoice Payments — Tracks payments made towards manual invoices
+export const manualInvoicePayments = pgTable('manual_invoice_payments', {
+  id: serial('id').primaryKey(),
+  manualInvoiceId: integer('manual_invoice_id').notNull().references(() => manualInvoices.id, { onDelete: 'cascade' }),
+  amount: decimal('amount', { precision: 10, scale: 2 }).notNull(),
+  currency: varchar('currency', { length: 3 }).default('SAR').notNull(),
+  method: varchar('method', { length: 50 }), // bank_transfer, deposit, cash
+  referenceNumber: varchar('reference_number', { length: 100 }),
+  paidAt: timestamp('paid_at').defaultNow().notNull(),
+  status: depositTransactionStatusEnum('status').default('completed').notNull(),
+  meta: jsonb('meta'), // termin, terminLabel, receiptNumber, description, notes
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export type ManualInvoicePayment = typeof manualInvoicePayments.$inferSelect;
+export type NewManualInvoicePayment = typeof manualInvoicePayments.$inferInsert;
+
+// Manual Invoice Receipts — Official Kwitansi generated for manual invoice payments
+export const manualInvoiceReceipts = pgTable('manual_invoice_receipts', {
+  id: serial('id').primaryKey(),
+  manualInvoiceId: integer('manual_invoice_id').notNull().references(() => manualInvoices.id, { onDelete: 'cascade' }),
+  paymentId: integer('payment_id').references(() => manualInvoicePayments.id, { onDelete: 'set null' }),
+  number: varchar('number', { length: 50 }).notNull().unique(), // Format: RCP-MAN-YYYY-XXXX
+  totalAmount: decimal('total_amount', { precision: 10, scale: 2 }).notNull(),
+  paidAmount: decimal('paid_amount', { precision: 10, scale: 2 }).notNull(),
+  balanceDue: decimal('balance_due', { precision: 10, scale: 2 }).notNull(),
+  currency: varchar('currency', { length: 3 }).default('SAR').notNull(),
+  issueDate: timestamp('issue_date').defaultNow().notNull(),
+  payerName: varchar('payer_name', { length: 255 }).notNull(),
+  payerEmail: varchar('payer_email', { length: 255 }),
+  payerPhone: varchar('payer_phone', { length: 50 }),
+  payerAddress: text('payer_address'),
+  pdfUrl: text('pdf_url'),
+  meta: jsonb('meta'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export type ManualInvoiceReceipt = typeof manualInvoiceReceipts.$inferSelect;
+export type NewManualInvoiceReceipt = typeof manualInvoiceReceipts.$inferInsert;
+
 
 // Custom LA Expenses — Tracking money out to suppliers per Custom LA request
 export const customLaExpenseStatusEnum = pgEnum('custom_la_expense_status', ['pending', 'paid', 'cancelled']);
@@ -784,6 +838,23 @@ export const customLaExpenses = pgTable('custom_la_expenses', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+// Exchange Rates table — stores BCA exchange rate history
+export const exchangeRates = pgTable('exchange_rates', {
+  id: serial('id').primaryKey(),
+  baseCurrency: varchar('base_currency', { length: 3 }).notNull().default('SAR'),
+  quoteCurrency: varchar('quote_currency', { length: 3 }).notNull().default('IDR'),
+  rateType: varchar('rate_type', { length: 50 }).notNull().default('BANK_NOTES_SELL'),
+  rate: decimal('rate', { precision: 15, scale: 4 }).notNull(),
+  source: varchar('source', { length: 50 }).notNull().default('BCA'),
+  sourceUrl: text('source_url'),
+  sourceUpdatedAt: timestamp('source_updated_at'),
+  fetchedAt: timestamp('fetched_at').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export type ExchangeRate = typeof exchangeRates.$inferSelect;
+export type NewExchangeRate = typeof exchangeRates.$inferInsert;
 
 // Store-specific Enums
 export const storePaymentStatusEnum = pgEnum('store_payment_status', ['unpaid', 'partial', 'paid', 'verified', 'failed']);
@@ -1320,3 +1391,54 @@ export type AgentRequestTimelineEntry = typeof agentRequestTimeline.$inferSelect
 export type NewAgentRequestTimelineEntry = typeof agentRequestTimeline.$inferInsert;
 export type AgentNotification = typeof agentNotifications.$inferSelect;
 export type NewAgentNotification = typeof agentNotifications.$inferInsert;
+
+// Dynamic Invoice Terms & Conditions Settings
+export const invoiceTermsSettings = pgTable('invoice_terms_settings', {
+  id: serial('id').primaryKey(),
+  type: varchar('type', { length: 50 }).notNull().unique(), // 'hotel', 'manual', 'transportation', 'custom_la', 'muthowif'
+  name: varchar('name', { length: 100 }).notNull(), // Label for UI display
+  title: varchar('title', { length: 255 }).notNull().default('Ketentuan Pemesanan'),
+  checkInTime: varchar('check_in_time', { length: 20 }).default('16:00'),
+  checkOutTime: varchar('check_out_time', { length: 20 }).default('12:00'),
+  terms: jsonb('terms').notNull(), // Array of string bullet points
+  notes: text('notes'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export type InvoiceTermsSetting = typeof invoiceTermsSettings.$inferSelect;
+export type NewInvoiceTermsSetting = typeof invoiceTermsSettings.$inferInsert;
+
+// Client Notification Logs — Records outbound Email & WhatsApp delivery attempts and statuses
+export const notificationLogs = pgTable('notification_logs', {
+  id: serial('id').primaryKey(),
+  bookingId: integer('booking_id').notNull().references(() => bookings.id, { onDelete: 'cascade' }),
+  clientId: integer('client_id').references(() => clients.id, { onDelete: 'set null' }),
+  type: varchar('type', { length: 50 }).notNull(), // 'payment_confirmation' | 'voucher'
+  channel: varchar('channel', { length: 20 }).notNull(), // 'email' | 'whatsapp'
+  recipient: varchar('recipient', { length: 255 }).notNull(), // email address or phone number
+  status: varchar('status', { length: 20 }).default('pending').notNull(), // 'pending' | 'sent' | 'failed'
+  referenceId: varchar('reference_id', { length: 100 }), // paymentId, voucherNumber, etc. for idempotency
+  providerMessageId: text('provider_message_id'),
+  errorMessage: text('error_message'),
+  retryCount: integer('retry_count').default(0).notNull(),
+  sentAt: timestamp('sent_at'),
+  failedAt: timestamp('failed_at'),
+  metadata: jsonb('metadata'), // Extra details: payment amount, termin, pdf url, etc.
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const notificationLogsRelations = relations(notificationLogs, ({ one }) => ({
+  booking: one(bookings, {
+    fields: [notificationLogs.bookingId],
+    references: [bookings.id],
+  }),
+  client: one(clients, {
+    fields: [notificationLogs.clientId],
+    references: [clients.id],
+  }),
+}));
+
+export type NotificationLog = typeof notificationLogs.$inferSelect;
+export type NewNotificationLog = typeof notificationLogs.$inferInsert;

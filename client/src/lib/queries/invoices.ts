@@ -99,6 +99,8 @@ export interface PayInvoiceData {
   amount: number;
   referenceNumber?: string;
   description?: string;
+  sendEmail?: boolean;
+  sendWhatsApp?: boolean;
 }
 
 export function usePayInvoice() {
@@ -106,12 +108,21 @@ export function usePayInvoice() {
 
   return useMutation({
     mutationFn: async (data: PayInvoiceData) => {
-      const payload: { method: PayInvoiceData['method']; amount: number; referenceNumber?: string; description?: string } = {
+      const payload: {
+        method: PayInvoiceData['method'];
+        amount: number;
+        referenceNumber?: string;
+        description?: string;
+        sendEmail?: boolean;
+        sendWhatsApp?: boolean;
+      } = {
         method: data.method,
         amount: data.amount,
       };
       if (data.referenceNumber) payload.referenceNumber = data.referenceNumber;
       if (data.description) payload.description = data.description;
+      if (data.sendEmail !== undefined) payload.sendEmail = data.sendEmail;
+      if (data.sendWhatsApp !== undefined) payload.sendWhatsApp = data.sendWhatsApp;
 
       const response = await apiClient.post<{ success: boolean; data: Invoice }>(
         API_ENDPOINTS.INVOICE_PAY(data.id),
@@ -174,6 +185,160 @@ export function useDeleteInvoice() {
   });
 }
 
+// ==========================================
+// Merge Invoice Types & Hooks
+// ==========================================
+
+export type InvoiceSourceType = 'hotel' | 'transportation' | 'service_order' | 'custom_la' | 'muthowif' | 'agent_request' | 'manual';
+
+export interface MergeInvoiceSourceItem {
+  id: number;
+  type: InvoiceSourceType;
+  number?: string;
+  description?: string;
+  quantity?: number;
+  routeDescriptions?: Record<string, string>;
+  lineItemDescriptions?: Record<string, string>;
+}
+
+export interface MergeInvoiceLineItemPreview {
+  itemKey: string;
+  routeId?: number;
+  description: string;
+  notes: string;
+  quantity: number;
+  originalAmount: string;
+  convertedAmount: string;
+  unitPrice: string;
+}
+
+export interface MergeInvoiceItemPreview {
+  invoiceId: number;
+  invoiceNumber: string;
+  type: InvoiceSourceType;
+  typeLabel: string;
+  description: string;
+  quantity: number;
+  unitPrice: string;
+  originalAmount: string;
+  originalUnitPrice?: string;
+  originalCurrency: string;
+  convertedAmount: string;
+  convertedCurrency: string;
+  exchangeRate: number;
+  clientName: string;
+  bookingCode?: string;
+  status: string;
+  lineItems?: MergeInvoiceLineItemPreview[];
+}
+
+export interface MergeInvoicePreviewData {
+  items: MergeInvoiceItemPreview[];
+  totalAmount: string;
+  targetCurrency: string;
+  exchangeRates: Record<string, number>;
+  uniqueClients: string[];
+  warnings: string[];
+}
+
+export interface MergeInvoicePreviewResponse {
+  success: boolean;
+  data: MergeInvoicePreviewData;
+}
+
+export interface ExecuteMergeInvoicePayload {
+  invoices: MergeInvoiceSourceItem[];
+  targetCurrency: string;
+  clientName: string;
+  clientEmail?: string;
+  clientPhone?: string;
+  clientAddress?: string;
+  title?: string;
+  issueDate?: string;
+  dueDate: string;
+  notes?: string;
+}
+
+export interface ExecuteMergeInvoiceResponse {
+  success: boolean;
+  message?: string;
+  data: {
+    id: number;
+    number: string;
+    amount: string;
+    currency: string;
+    sourceCount: number;
+    pdfUrl?: string | null;
+    downloadUrl?: string;
+  };
+}
+
+export interface MergeFromBookingsResponse {
+  success: boolean;
+  data: {
+    /** Invoice per booking; drafts are auto-created for bookings that had none */
+    invoices: (Invoice & { type: string; created: boolean; alreadyMergedInto: string | null })[];
+    createdCount: number;
+    warnings: string[];
+  };
+}
+
+export function usePrepareMergeFromBookings() {
+  return useMutation({
+    mutationFn: async (bookings: { serviceType: 'hotel' | 'transportation' | 'muthowif'; id: number }[]) => {
+      const response = await apiClient.post<MergeFromBookingsResponse>(
+        API_ENDPOINTS.INVOICE_MERGE_FROM_BOOKINGS,
+        { bookings }
+      );
+      return response.data;
+    },
+  });
+}
+
+export function useMergeInvoicePreview() {
+  return useMutation({
+    mutationFn: async ({
+      invoices,
+      targetCurrency = 'SAR',
+    }: {
+      invoices: MergeInvoiceSourceItem[];
+      targetCurrency: string;
+    }) => {
+      const response = await apiClient.post<MergeInvoicePreviewResponse>(
+        API_ENDPOINTS.INVOICE_MERGE_PREVIEW,
+        { invoices, targetCurrency }
+      );
+      return response.data;
+    },
+  });
+}
+
+export function useExecuteMergeInvoice() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (payload: ExecuteMergeInvoicePayload) => {
+      const response = await apiClient.post<ExecuteMergeInvoiceResponse>(
+        API_ENDPOINTS.INVOICE_MERGE,
+        payload
+      );
+      return response;
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: invoiceKeys.lists() });
+      if (res?.data?.downloadUrl) {
+        try {
+          apiClient.downloadFile(res.data.downloadUrl, `${res.data.number}.pdf`).catch(err => {
+            console.warn('Auto download merged invoice failed:', err);
+          });
+        } catch (e) {
+          console.warn('Auto download error:', e);
+        }
+      }
+    },
+  });
+}
+
 // Manual invoice types
 export interface CreateManualInvoiceItem {
   description: string;
@@ -181,6 +346,17 @@ export interface CreateManualInvoiceItem {
   unitPrice: number;
   total?: number;
   notes?: string;
+}
+
+export interface ManualInvoicePaymentTerm {
+  termNumber: number;
+  label: string;
+  percentage: number;
+  amount: number;
+  dueDate: string;
+  notes?: string;
+  idrAmount?: number;
+  exchangeRate?: number;
 }
 
 export interface CreateManualInvoiceData {
@@ -195,6 +371,7 @@ export interface CreateManualInvoiceData {
   dueDate: string;
   notes?: string;
   items: CreateManualInvoiceItem[];
+  paymentTerms?: ManualInvoicePaymentTerm[];
 }
 
 export interface CreateManualInvoiceResponse {
@@ -233,6 +410,320 @@ export function useCreateManualInvoice() {
           console.warn('Auto download trigger error:', e);
         }
       }
+    },
+  });
+}
+
+// Manual invoice types
+export interface ManualInvoicePaymentRecord {
+  id: number;
+  manualInvoiceId: number;
+  amount: string;
+  currency: string;
+  method?: string;
+  referenceNumber?: string;
+  paidAt: string;
+  status: string;
+  meta?: {
+    termin?: number;
+    terminLabel?: string;
+    description?: string;
+    receiptNumber?: string;
+  };
+}
+
+export interface ManualInvoiceReceiptRecord {
+  id: number;
+  manualInvoiceId: number;
+  paymentId?: number;
+  number: string;
+  totalAmount: string;
+  paidAmount: string;
+  balanceDue: string;
+  currency: string;
+  issueDate: string;
+  payerName: string;
+  payerEmail?: string;
+  payerPhone?: string;
+  payerAddress?: string;
+  pdfUrl?: string;
+  meta?: Record<string, any>;
+}
+
+export interface ManualInvoiceDetail {
+  id: number;
+  number: string;
+  clientId?: number | null;
+  clientName: string;
+  clientEmail?: string | null;
+  clientPhone?: string | null;
+  clientAddress?: string | null;
+  title?: string | null;
+  amount: string;
+  paidAmount: string;
+  currency: string;
+  issueDate: string;
+  dueDate: string;
+  status: 'draft' | 'sent' | 'paid' | 'pending' | 'overdue' | 'cancelled';
+  items: CreateManualInvoiceItem[];
+  paymentTerms?: ManualInvoicePaymentTerm[];
+  notes?: string | null;
+  pdfUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  client?: {
+    id: number;
+    name: string;
+    email?: string;
+    phone?: string;
+    address?: string;
+  } | null;
+  summary: {
+    totalAmount: number;
+    paidAmount: number;
+    remainingBalance: number;
+    currency: string;
+    clientDepositBalance: number;
+  };
+  payments: ManualInvoicePaymentRecord[];
+  receipts: ManualInvoiceReceiptRecord[];
+}
+
+// Get manual invoice by ID
+export function useManualInvoice(id?: string | number) {
+  return useQuery({
+    queryKey: ['manual-invoices', 'detail', id],
+    queryFn: async () => {
+      const response = await apiClient.get<{ success: boolean; data: ManualInvoiceDetail }>(
+        API_ENDPOINTS.INVOICE_MANUAL_DETAIL(id!)
+      );
+      return response.data;
+    },
+    enabled: !!id,
+  });
+}
+
+// Update manual invoice
+export function useUpdateManualInvoice() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ id, data }: { id: string | number; data: CreateManualInvoiceData }) => {
+      const response = await apiClient.put<{ success: boolean; message: string; data: any; downloadUrl?: string }>(
+        API_ENDPOINTS.INVOICE_MANUAL_UPDATE(id),
+        data
+      );
+      return response;
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['manual-invoices', 'detail', variables.id] });
+      queryClient.invalidateQueries({ queryKey: invoiceKeys.lists() });
+    },
+  });
+}
+
+// Record payment for manual invoice
+export interface PayManualInvoiceData {
+  manualInvoiceId: string | number;
+  method: 'bank_transfer' | 'deposit' | 'cash';
+  amount: number;
+  referenceNumber?: string;
+  description?: string;
+  autoGenerateReceipt?: boolean;
+  idrAmount?: number;
+  exchangeRate?: number;
+  sendEmail?: boolean;
+  sendWhatsApp?: boolean;
+}
+
+export function usePayManualInvoice() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (data: PayManualInvoiceData) => {
+      const response = await apiClient.post<{
+        success: boolean;
+        message: string;
+        data: {
+          payment: ManualInvoicePaymentRecord;
+          receipt?: ManualInvoiceReceiptRecord;
+          summary: any;
+        };
+      }>(API_ENDPOINTS.INVOICE_MANUAL_PAY(data.manualInvoiceId), {
+        method: data.method,
+        amount: data.amount,
+        referenceNumber: data.referenceNumber,
+        description: data.description,
+        autoGenerateReceipt: data.autoGenerateReceipt !== false,
+        idrAmount: data.idrAmount,
+        exchangeRate: data.exchangeRate,
+        sendEmail: data.sendEmail,
+        sendWhatsApp: data.sendWhatsApp,
+      });
+      return response;
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['manual-invoices', 'detail', variables.manualInvoiceId] });
+      queryClient.invalidateQueries({ queryKey: invoiceKeys.lists() });
+      queryClient.invalidateQueries({ queryKey: ['receipts'] });
+      queryClient.invalidateQueries({ queryKey: ['clients'] });
+    },
+  });
+}
+
+// Update / edit manual invoice payment
+export interface UpdateManualInvoicePaymentData {
+  manualInvoiceId: string | number;
+  paymentId: string | number;
+  data: {
+    amount?: number;
+    idrAmount?: number;
+    exchangeRate?: number;
+    method?: string;
+    referenceNumber?: string;
+    description?: string;
+    paidAt?: string;
+  };
+}
+
+export function useUpdateManualInvoicePayment() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ manualInvoiceId, paymentId, data }: UpdateManualInvoicePaymentData) => {
+      const response = await apiClient.put<{ success: boolean; message: string; paymentId: number }>(
+        API_ENDPOINTS.INVOICE_MANUAL_UPDATE_PAYMENT(manualInvoiceId, paymentId),
+        data
+      );
+      return response;
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['manual-invoices', 'detail', variables.manualInvoiceId] });
+      queryClient.invalidateQueries({ queryKey: invoiceKeys.lists() });
+      queryClient.invalidateQueries({ queryKey: ['receipts'] });
+      queryClient.invalidateQueries({ queryKey: ['clients'] });
+    },
+  });
+}
+
+// Delete / cancel manual invoice payment
+export function useDeleteManualInvoicePayment() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ manualInvoiceId, paymentId }: { manualInvoiceId: string | number; paymentId: string | number }) => {
+      const response = await apiClient.delete<{ success: boolean; message: string }>(
+        API_ENDPOINTS.INVOICE_MANUAL_DELETE_PAYMENT(manualInvoiceId, paymentId)
+      );
+      return response;
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['manual-invoices', 'detail', variables.manualInvoiceId] });
+      queryClient.invalidateQueries({ queryKey: invoiceKeys.lists() });
+      queryClient.invalidateQueries({ queryKey: ['receipts'] });
+      queryClient.invalidateQueries({ queryKey: ['clients'] });
+    },
+  });
+}
+
+// ==========================================
+// Invoice Terms & Conditions Settings Hooks
+// ==========================================
+
+export interface InvoiceTermsSetting {
+  id: number;
+  type: string;
+  name: string;
+  title: string;
+  checkInTime: string;
+  checkOutTime: string;
+  terms: string[];
+  notes?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpdateInvoiceTermsSettingPayload {
+  name?: string;
+  title?: string;
+  checkInTime?: string;
+  checkOutTime?: string;
+  terms?: string[];
+  notes?: string;
+}
+
+export const invoiceTermsKeys = {
+  all: ['invoice-terms-settings'] as const,
+  lists: () => [...invoiceTermsKeys.all, 'list'] as const,
+  detail: (type: string) => [...invoiceTermsKeys.all, 'detail', type] as const,
+};
+
+// Hook to get all terms settings
+export function useInvoiceTermsSettings() {
+  return useQuery({
+    queryKey: invoiceTermsKeys.lists(),
+    queryFn: async () => {
+      const response = await apiClient.get<{ success: boolean; data: InvoiceTermsSetting[] }>(
+        API_ENDPOINTS.INVOICE_TERMS_SETTINGS
+      );
+      return response.data;
+    },
+  });
+}
+
+// Hook to get terms setting by type
+export function useInvoiceTermsSetting(type: string) {
+  return useQuery({
+    queryKey: invoiceTermsKeys.detail(type),
+    queryFn: async () => {
+      const response = await apiClient.get<{
+        success: boolean;
+        data: {
+          title: string;
+          checkInTime: string;
+          checkOutTime: string;
+          terms: string[];
+          termsHtml: string;
+          setting?: InvoiceTermsSetting;
+        };
+      }>(API_ENDPOINTS.INVOICE_TERMS_SETTING_BY_TYPE(type));
+      return response.data;
+    },
+    enabled: !!type,
+  });
+}
+
+// Hook to update terms setting by type
+export function useUpdateInvoiceTermsSetting() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ type, data }: { type: string; data: UpdateInvoiceTermsSettingPayload }) => {
+      const response = await apiClient.put<{ success: boolean; message: string; data: InvoiceTermsSetting }>(
+        API_ENDPOINTS.INVOICE_TERMS_SETTING_BY_TYPE(type),
+        data
+      );
+      return response;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: invoiceTermsKeys.all });
+    },
+  });
+}
+
+// Hook to reset terms setting by type to defaults
+export function useResetInvoiceTermsSetting() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (type: string) => {
+      const response = await apiClient.post<{ success: boolean; message: string; data: InvoiceTermsSetting }>(
+        API_ENDPOINTS.INVOICE_TERMS_SETTING_RESET(type)
+      );
+      return response;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: invoiceTermsKeys.all });
     },
   });
 }

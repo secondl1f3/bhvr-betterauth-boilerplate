@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 import { authService } from "@/lib/auth"
 import { useCreateCustomLaRequest, useClients, useBookings, useServiceOrders } from "@/lib/queries"
+import { ClientSearchCombobox } from "@/components/clients/ClientSearchCombobox"
 import { useTransportationBookings } from "@/lib/queries/transportationBookings"
 import { formatCurrency } from "@/lib/utils"
 import { toast } from "sonner"
@@ -70,6 +71,16 @@ function CreateCustomLaWizard() {
   const { data: unlinkedServiceOrders = [], refetch: refetchSO, isFetching: isRefetchingSO } = useServiceOrders(formData.clientId, true);
 
   const handleClientChange = (clientId: string) => {
+    if (!clientId) {
+      setFormData(prev => ({
+        ...prev,
+        clientId: 0,
+        linkedBookingIds: [],
+        linkedTransportIds: [],
+        linkedServiceOrderIds: []
+      }))
+      return
+    }
     const id = parseInt(clientId)
     const client = clients.find(c => c.id === id)
     if (client) {
@@ -99,11 +110,19 @@ function CreateCustomLaWizard() {
     });
   }
   
+  const getServiceOrderTotalSAR = (s: any): number => {
+    const sar = parseFloat(s?.totalPriceSAR ?? s?.totalAmount ?? 0);
+    if (!isNaN(sar) && sar > 0) return sar;
+    const usd = parseFloat(s?.totalPriceUSD ?? 0);
+    const rate = parseFloat(s?.exchangeRateToSAR ?? 3.75) || 3.75;
+    return !isNaN(usd) && usd > 0 ? +(usd * rate).toFixed(2) : 0;
+  }
+
   const getSelectedTotal = () => {
     let total = 0;
     unlinkedBookings.filter((b:any) => formData.linkedBookingIds.includes(b.id)).forEach((b:any) => total += parseFloat(b.totalAmount || 0));
     unlinkedTransports.filter((t:any) => formData.linkedTransportIds.includes(t.id)).forEach((t:any) => total += parseFloat(t.totalAmount || 0));
-    unlinkedServiceOrders.filter((s:any) => formData.linkedServiceOrderIds.includes(s.id)).forEach((s:any) => total += parseFloat(s.totalAmount || 0));
+    unlinkedServiceOrders.filter((s:any) => formData.linkedServiceOrderIds.includes(s.id)).forEach((s:any) => total += getServiceOrderTotalSAR(s));
     
     // add handling & custom free-text items
     const handlingTotal = (formData.handlingAirport * formData.totalPax) + 
@@ -149,7 +168,7 @@ function CreateCustomLaWizard() {
 
       let totalVisa = 0;
       selectedServiceOrders.forEach((s: any) => {
-        totalVisa += parseFloat(s.totalAmount || s.totalPriceSAR || 0);
+        totalVisa += getServiceOrderTotalSAR(s);
       });
 
       const handlingDetails: Record<string, any> = {
@@ -251,14 +270,14 @@ function CreateCustomLaWizard() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div>
                 <label className="block text-xs font-semibold text-zinc-700 uppercase tracking-wider mb-2">Pilih Client Terdaftar *</label>
-                <select 
-                  value={formData.clientId} 
-                  onChange={(e) => handleClientChange(e.target.value)} 
-                  className="w-full h-10 px-3 border border-[#e5e7eb] rounded-md focus:border-[#111111] focus:ring-1 focus:ring-[#111111] bg-white text-sm"
-                >
-                  <option value="">Pilih Client</option>
-                  {clients.map((c:any) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                </select>
+                <ClientSearchCombobox
+                  clients={clients}
+                  selectedClientId={formData.clientId ? formData.clientId.toString() : ""}
+                  onSelectClient={handleClientChange}
+                  isLoading={isClientsLoading}
+                  onAddNewClient={() => navigate({ to: "/clients/create", search: { redirectTo: "/create-custom-la" } })}
+                  className="w-full h-10"
+                />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-zinc-700 uppercase tracking-wider mb-2">Nama Group / PIC</label>
@@ -472,8 +491,15 @@ function CreateCustomLaWizard() {
                             className="h-4 w-4 rounded border-gray-300 text-zinc-950 focus:ring-zinc-950 mt-1 pointer-events-none accent-black" 
                           />
                         </div>
-                        <div className="text-xs text-zinc-500 mt-1">Pax: {s.totalPax}</div>
-                        <div className="font-bold text-xs mt-3 text-zinc-900">{formatCurrency(s.totalAmount, s.currency || 'SAR')}</div>
+                        <div className="text-xs text-zinc-500 mt-1">Pax: {s.totalPeople ?? s.totalPax ?? 0}</div>
+                        <div className="font-bold text-xs mt-3 text-zinc-900">
+                          {formatCurrency(getServiceOrderTotalSAR(s), 'SAR')}
+                          {Number(s.totalPriceUSD || 0) > 0 && (
+                            <span className="ml-1.5 font-normal text-zinc-500">
+                              ({formatCurrency(s.totalPriceUSD, 'USD')})
+                            </span>
+                          )}
+                        </div>
                       </div>
                     );
                   })}

@@ -45,6 +45,7 @@ import {
   useServiceOrderBilling,
   usePayServiceOrder,
   useDeleteServiceOrderPayment,
+  formatServiceProductLabel,
   type ServiceOrderStatus
 } from "@/lib/queries/serviceOrders"
 import { DueDateModal } from "@/components/modals/DueDateModal"
@@ -102,6 +103,8 @@ function ServiceOrderDetailPage() {
     referenceNumber?: string;
     description?: string;
     autoGenerateReceipt: boolean;
+    sendEmail?: boolean;
+    sendWhatsApp?: boolean;
   }) => {
     const result = await payServiceOrder.mutateAsync({
       serviceOrderId,
@@ -110,6 +113,8 @@ function ServiceOrderDetailPage() {
       referenceNumber: data.referenceNumber,
       description: data.description,
       autoGenerateReceipt: data.autoGenerateReceipt,
+      sendEmail: data.sendEmail,
+      sendWhatsApp: data.sendWhatsApp,
     })
     toast.success('Pembayaran berhasil dicatat!')
     if (result.data?.receipt?.number) {
@@ -118,7 +123,7 @@ function ServiceOrderDetailPage() {
   }
 
   const handleDeletePayment = async (paymentId: number, amount: number) => {
-    if (!window.confirm(`Yakin ingin membatalkan/menghapus pembayaran sebesar ${formatCurrency(amount, 'SAR')} ini? Sisa tagihan dan status akan diperbarui otomatis.`)) {
+    if (!window.confirm(`Yakin ingin membatalkan/menghapus pembayaran sebesar ${formatCurrency(amount, billingSummary?.currency || serviceOrder?.currency || 'USD')} ini? Sisa tagihan dan status akan diperbarui otomatis.`)) {
       return
     }
     try {
@@ -177,20 +182,24 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
     window.open(whatsappUrl, '_blank')
   }
 
-  const handleInvoiceSubmit = async (dueDate: string) => {
+  const handleInvoiceSubmit = async (dueDate: string, options?: { sendEmail?: boolean; sendWhatsApp?: boolean }) => {
     if (!serviceOrder) return
 
     try {
       if (isRegenerateMode) {
         await regenerateInvoice.mutateAsync({
           serviceOrderId,
-          customDueDate: dueDate
+          customDueDate: dueDate,
+          sendEmail: options?.sendEmail,
+          sendWhatsApp: options?.sendWhatsApp,
         })
         toast.success('Invoice regenerated successfully!')
       } else {
         await generateInvoice.mutateAsync({
           serviceOrderId,
-          customDueDate: dueDate
+          customDueDate: dueDate,
+          sendEmail: options?.sendEmail,
+          sendWhatsApp: options?.sendWhatsApp,
         })
         toast.success('Invoice generated successfully!')
       }
@@ -456,8 +465,15 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
                 <Plane className="h-4 w-4 text-gray-500" />
               </div>
               <div>
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">Product Type</p>
-                <p className="font-semibold text-gray-800 text-sm capitalize">{serviceOrder.productType?.replace('_', ' ') || 'N/A'}</p>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-500">Product Type</p>
+                <div className="flex items-center gap-2 mt-0.5">
+                  <p className="font-semibold text-gray-900 text-sm">{formatServiceProductLabel(serviceOrder.productType)}</p>
+                  {serviceOrder.productType === 'visa_siskopatuh' && (
+                    <Badge variant="outline" className="text-[10px] font-semibold py-0 px-1.5 rounded bg-zinc-100 text-zinc-700 border-zinc-200 shadow-none">
+                      Bundle (2 Item Invoice)
+                    </Badge>
+                  )}
+                </div>
               </div>
             </div>
           </CardContent>
@@ -501,6 +517,56 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
             </div>
           </CardContent>
         </Card>
+
+        {/* Bundle / Itemized Breakdown (Visa + SISKOPATUH / BRN) */}
+        {Array.isArray(serviceOrder.meta?.bundleItems) && serviceOrder.meta.bundleItems.length > 0 && (
+          <Card className="border border-[#e5e7eb] rounded-xl shadow-none bg-white overflow-hidden">
+            <CardHeader className="border-b border-gray-100 py-4 px-6 flex flex-row items-center justify-between space-y-0">
+              <CardTitle className="text-xs font-semibold uppercase tracking-wider text-gray-600 flex items-center space-x-2">
+                <Package className="h-4 w-4 text-gray-500" />
+                <span>Rincian Item Layanan (Invoice)</span>
+              </CardTitle>
+              <span className="text-xs text-gray-600 font-mono">
+                {serviceOrder.meta.bundleItems.length} Item
+              </span>
+            </CardHeader>
+            <CardContent className="p-0">
+              <div className="overflow-x-auto w-full">
+                <table className="w-full border-collapse text-sm">
+                  <thead className="bg-[#f9fafb]">
+                    <tr className="border-b border-[#e5e7eb]">
+                      <th className="text-left text-[10px] font-semibold uppercase tracking-wider text-gray-600 px-6 py-3">No</th>
+                      <th className="text-left text-[10px] font-semibold uppercase tracking-wider text-gray-600 px-6 py-3">Item Layanan</th>
+                      <th className="text-center text-[10px] font-semibold uppercase tracking-wider text-gray-600 px-4 py-3">Pax</th>
+                      <th className="text-right text-[10px] font-semibold uppercase tracking-wider text-gray-600 px-6 py-3">Harga / Pax</th>
+                      <th className="text-right text-[10px] font-semibold uppercase tracking-wider text-gray-600 px-6 py-3">Subtotal</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e5e7eb]">
+                    {serviceOrder.meta.bundleItems.map((item: any, idx: number) => (
+                      <tr key={idx}>
+                        <td className="px-6 py-3 text-gray-600 font-mono">{idx + 1}</td>
+                        <td className="px-6 py-3">
+                          <div className="font-semibold text-gray-900">{item.name}</div>
+                          {item.description && <div className="text-xs text-gray-600">{item.description}</div>}
+                        </td>
+                        <td className="px-4 py-3 text-center text-gray-700 font-mono">{item.pax}</td>
+                        <td className="px-6 py-3 text-right text-gray-700 font-mono">{formatCurrency(item.unitPriceUSD, 'USD')}</td>
+                        <td className="px-6 py-3 text-right font-semibold text-gray-900 font-mono">{formatCurrency(item.lineTotalUSD, 'USD')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-[#f9fafb] border-t border-[#e5e7eb]">
+                      <td colSpan={4} className="px-6 py-3 text-right font-semibold text-gray-700">Total Tagihan (USD)</td>
+                      <td className="px-6 py-3 text-right font-bold text-[#111111] font-mono">{formatCurrency(serviceOrder.totalPriceUSD, 'USD')}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
         {/* Travel Information */}
         <Card className="border border-[#e5e7eb] rounded-xl shadow-none bg-white">
@@ -774,17 +840,17 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
               <div className="space-y-1">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Total Tagihan</span>
                 <p className="text-xl font-bold font-mono text-zinc-900">
-                  {formatCurrency(billingSummary?.totalAmount || serviceOrder.totalPriceSAR, 'SAR')}
+                  {formatCurrency(billingSummary?.totalAmount || serviceOrder.totalPriceUSD, billingSummary?.currency || serviceOrder.currency || 'USD')}
                 </p>
                 <p className="text-[11px] font-mono text-zinc-400">
-                  {formatCurrency(serviceOrder.totalPriceUSD, 'USD')} (USD)
+                  {serviceOrder.totalPeople} Jamaah ({formatCurrency(serviceOrder.unitPriceUSD, 'USD')}/pax)
                 </p>
               </div>
 
               <div className="space-y-1 border-t md:border-t-0 md:border-l border-zinc-200/60 pt-3 md:pt-0 md:pl-4">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Telah Dibayar</span>
                 <p className="text-xl font-bold font-mono text-emerald-600">
-                  {formatCurrency(billingSummary?.paidAmount || 0, 'SAR')}
+                  {formatCurrency(billingSummary?.paidAmount || 0, billingSummary?.currency || serviceOrder.currency || 'USD')}
                 </p>
                 <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 font-medium">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
@@ -797,7 +863,7 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
                 <p className={`text-xl font-bold font-mono ${
                   (billingSummary?.remainingBalance || 0) === 0 ? 'text-emerald-600' : 'text-rose-600'
                 }`}>
-                  {formatCurrency(billingSummary?.remainingBalance ?? serviceOrder.totalPriceSAR, 'SAR')}
+                  {formatCurrency(billingSummary?.remainingBalance ?? serviceOrder.totalPriceUSD, billingSummary?.currency || serviceOrder.currency || 'USD')}
                 </p>
                 <p className="text-[11px] text-zinc-400">
                   {(billingSummary?.remainingBalance || 0) === 0 ? 'Semua tagihan lunas' : 'Menunggu pelunasan'}
@@ -876,7 +942,7 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
                               )}
                             </td>
                             <td className="py-3 px-4 text-right font-mono font-bold text-emerald-600 text-sm">
-                              {formatCurrency(p.amount, p.currency || 'SAR')}
+                              {formatCurrency(p.amount, p.currency || billingSummary?.currency || serviceOrder.currency || 'USD')}
                             </td>
                             <td className="py-3 px-4 text-right">
                               <div className="flex items-center justify-end space-x-2">
@@ -940,11 +1006,7 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
             </div>
             <div>
               <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-0.5">Total Price (USD)</label>
-              <p className="text-lg font-bold text-emerald-600 font-mono">{formatCurrency(serviceOrder.totalPriceUSD, 'USD')}</p>
-            </div>
-            <div>
-              <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-0.5">Total Price (SAR)</label>
-              <p className="text-lg font-bold text-blue-600 font-mono">{formatCurrency(serviceOrder.totalPriceSAR, 'SAR')}</p>
+              <p className="text-lg font-bold text-blue-600 font-mono">{formatCurrency(serviceOrder.totalPriceUSD, 'USD')}</p>
             </div>
           </CardContent>
         </Card>
@@ -989,10 +1051,10 @@ Total: ${serviceOrder.totalPriceUSD ? formatCurrency(serviceOrder.totalPriceUSD,
         isOpen={isPaymentModalOpen}
         onClose={() => setIsPaymentModalOpen(false)}
         orderNumber={serviceOrder.number}
-        totalAmount={billingSummary?.totalAmount || parseFloat(serviceOrder.totalPriceSAR)}
+        totalAmount={billingSummary?.totalAmount || parseFloat(serviceOrder.totalPriceUSD)}
         paidAmount={billingSummary?.paidAmount || 0}
-        remainingBalance={billingSummary?.remainingBalance ?? parseFloat(serviceOrder.totalPriceSAR)}
-        currency={billingSummary?.currency || 'SAR'}
+        remainingBalance={billingSummary?.remainingBalance ?? parseFloat(serviceOrder.totalPriceUSD)}
+        currency={billingSummary?.currency || serviceOrder.currency || 'USD'}
         clientName={serviceOrder.clientName || serviceOrder.groupLeaderName}
         clientDepositBalance={billingSummary?.clientDepositBalance || 0}
         onSubmit={handleRecordPayment}

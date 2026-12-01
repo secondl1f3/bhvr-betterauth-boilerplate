@@ -1,8 +1,11 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { getCurrentSarToIdrRate, formatIdr } from '../services/ExchangeRateService';
+import { InvoiceTermsService } from '../services/InvoiceTermsService';
 
 export interface InvoiceTemplateData {
   brandName: string;
+  brandTagline?: string;
   logoBase64: string;
   saudiRiyalSVGBase64: string;
   invoiceNo: string;
@@ -42,6 +45,7 @@ export interface InvoiceTemplateData {
       startDate: string;
       endDate: string;
       nights: number;
+      quantity?: number;
       pricePerNight: string;
       subtotal: string;
     }>;
@@ -82,7 +86,18 @@ export interface InvoiceTemplateData {
     policyCheckOutTime: string;
   };
 
+  termsTitle?: string;
+  termsHtml?: string;
+  termsList?: string[];
+
   notes?: string;
+
+  // IDR conversion (from BCA exchange rate)
+  hasExchangeRate?: boolean;
+  grandTotalIdr?: string;
+  balanceDueIdr?: string;
+  exchangeRateValue?: string;
+  exchangeRateSource?: string;
 }
 
 export interface VoucherTemplateData {
@@ -286,7 +301,11 @@ export class TemplateEngine {
   private replacePlaceholders(template: string, data: any): string {
     let result = template;
 
-    // Handle simple placeholders {{variable}} (top-level only, before loops)
+    // Handle each loops FIRST so loop-scoped placeholders (e.g. period {{subtotal}})
+    // are not overwritten by top-level placeholders with the same name
+    result = this.processEachBlocks(result, data);
+
+    // Handle simple top-level placeholders {{variable}}
     result = result.replace(/\{\{(\w+)\}\}/g, (match, key) => {
       const value = data[key];
       if (value !== undefined && value !== null) {
@@ -294,9 +313,6 @@ export class TemplateEngine {
       }
       return match;
     });
-
-    // Handle each loops with proper nesting support
-    result = this.processEachBlocks(result, data);
 
     // Handle top-level conditional blocks {{#if variable}}...{{/if}} (no else)
     result = result.replace(/\{\{#if\s+(\w+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (match, key, content) => {
@@ -455,7 +471,7 @@ export class TemplateHelpers {
   /**
    * Prepare invoice data for template
    */
-  static prepareInvoiceData(
+  static async prepareInvoiceData(
     invoice: any,
     booking: any,
     client: any,
@@ -463,7 +479,7 @@ export class TemplateHelpers {
     customDueDate: Date | string,
     customInvoiceDate?: Date | string,
     extraServiceItems: any[] = []
-  ): InvoiceTemplateData {
+  ): Promise<InvoiceTemplateData & { templateName?: string }> {
     const checkInDate = this.formatDate(booking.checkIn);
     const checkOutDate = this.formatDate(booking.checkOut);
     const totalNights = this.calculateDuration(booking.checkIn, booking.checkOut);
@@ -484,6 +500,7 @@ export class TemplateHelpers {
       let lineTotal = 0;
       let roomRatePerNight = 0;
       let pricingPeriods: any[] = [];
+      let itemNights = totalNights || 0;
 
       if (item.hasPricingPeriods && item.pricingPeriods && item.pricingPeriods.length > 0) {
         console.log('Processing item with pricing periods:', {
@@ -491,27 +508,41 @@ export class TemplateHelpers {
           pricingPeriodsCount: item.pricingPeriods.length
         });
 
+        let periodTotalNights = 0;
+
         // Item has pricing periods - use them for calculations
         pricingPeriods = item.pricingPeriods.map((period: any) => {
-          const unitPrice = typeof period.unitPrice === 'string'
+          const unitPriceRaw = typeof period.unitPrice === 'string'
             ? parseFloat(period.unitPrice)
             : Number(period.unitPrice);
-          const periodSubtotal = typeof period.subtotal === 'string'
+          const unitPrice = isNaN(unitPriceRaw) ? 0 : unitPriceRaw;
+          const periodNights = Number(period.nights) || 0;
+          const periodSubtotalRaw = typeof period.subtotal === 'string'
             ? parseFloat(period.subtotal)
             : Number(period.subtotal);
+          const periodSubtotalPerRoom = isNaN(periodSubtotalRaw)
+            ? unitPrice * periodNights
+            : periodSubtotalRaw;
+          const periodTotal = periodSubtotalPerRoom * quantity;
 
-          lineTotal += periodSubtotal;
+          lineTotal += periodTotal;
+          periodTotalNights += periodNights;
 
           return {
             startDate: this.formatDate(period.startDate),
             endDate: this.formatDate(period.endDate),
-            nights: period.nights || 0,
+            nights: periodNights,
+            quantity,
             pricePerNight: TemplateHelpers.formatCurrency(unitPrice),
-            subtotal: TemplateHelpers.formatCurrency(periodSubtotal)
+            subtotal: TemplateHelpers.formatCurrency(periodTotal)
           };
         });
 
-        // For pricing periods, roomRate is shown as "Variable" in template
+        if (periodTotalNights > 0) {
+          itemNights = periodTotalNights;
+        }
+
+        // For pricing periods, roomRate is shown as "Seasonal" in template
         roomRatePerNight = 0; // Not used when hasPricingPeriods is true
       } else {
         console.log('Processing item without pricing periods:', {
@@ -557,13 +588,13 @@ export class TemplateHelpers {
         roomType: roomTypeMap[item.roomType] || item.roomType || 'Standard Room',
         mealPlan: this.formatMealPlan(booking.mealPlan) || 'No Meal',
         quantity: quantity || 1,
-        nights: totalNights || 0,
+        nights: itemNights,
         roomRate: formattedRoomRate,
         lineTotal: formattedLineTotal,
         // Business rules for combined invoice display
         productName: booking.hotelName || 'Hotel',
         detailText: `${roomTypeMap[item.roomType] || item.roomType} • ${this.formatDate(booking.checkIn)} - ${this.formatDate(booking.checkOut)}`,
-        nightsDisplay: (item.hasPricingPeriods ? 'Variable' : String(totalNights || 0)),
+        nightsDisplay: String(itemNights),
         unitPriceVariable: !!item.hasPricingPeriods,
         hasPricingPeriods: item.hasPricingPeriods || false,
         pricingPeriods: pricingPeriods || []
@@ -686,8 +717,12 @@ export class TemplateHelpers {
 
 
 
+    // Fetch dynamic terms & conditions setting
+    const termsConfig = await InvoiceTermsService.getByType('hotel');
+
     const finalData = {
       brandName: "Musafirin",
+      brandTagline: "We are musafirin of Baitullah",
       logoBase64: this.getLogoBase64(),
       saudiRiyalSVGBase64: this.getSaudiRiyalSVGBase64(),
       invoiceNo: invoice.number,
@@ -732,12 +767,16 @@ export class TemplateHelpers {
         phone: "+6281235623973"
       },
 
+      termsTitle: termsConfig.title || "Ketentuan Pemesanan",
+      termsHtml: termsConfig.termsHtml,
+      termsList: termsConfig.terms,
+
       terms: {
         downPaymentPercent: 30,
         settlementDeadline: this.formatDate(customDueDate),
         cancellationPolicy: "Pembatalan ≤ 7 hari sebelum check-in dikenakan 1 malam; ≤ 72 jam non-refundable, mengikuti kebijakan hotel.",
-        policyCheckInTime: "15:00",
-        policyCheckOutTime: "12:00"
+        policyCheckInTime: termsConfig.checkInTime || "16:00",
+        policyCheckOutTime: termsConfig.checkOutTime || "12:00"
       },
 
       notes: "Harap bawa ID saat check-in."
@@ -779,8 +818,32 @@ export class TemplateHelpers {
       grandTotal: finalData.grandTotal
     });
 
+    // Fetch exchange rate for IDR display
+    let exchangeRateInfo: { hasExchangeRate: boolean; grandTotalIdr: string; balanceDueIdr: string; exchangeRateValue: string; exchangeRateSource: string } = {
+      hasExchangeRate: false,
+      grandTotalIdr: '',
+      balanceDueIdr: '',
+      exchangeRateValue: '',
+      exchangeRateSource: '',
+    };
+    try {
+      const rateData = await getCurrentSarToIdrRate();
+      const grandTotalIdrAmount = Math.round(grandTotal * rateData.rate);
+      const balanceDueIdrAmount = Math.round(balanceDue * rateData.rate);
+      exchangeRateInfo = {
+        hasExchangeRate: true,
+        grandTotalIdr: formatIdr(grandTotalIdrAmount),
+        balanceDueIdr: formatIdr(balanceDueIdrAmount),
+        exchangeRateValue: new Intl.NumberFormat('id-ID').format(rateData.rate),
+        exchangeRateSource: 'BCA Bank Notes Sell',
+      };
+    } catch (err) {
+      console.warn('[Template] Could not fetch exchange rate for invoice IDR display:', err instanceof Error ? err.message : err);
+    }
+
     return {
       ...finalData,
+      ...exchangeRateInfo,
       templateName
     };
   }

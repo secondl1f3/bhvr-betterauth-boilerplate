@@ -243,6 +243,11 @@ export const API_ENDPOINTS = {
   // Invoice endpoints
   INVOICES: '/api/invoices',
   INVOICE_MANUAL: '/api/invoices/manual',
+  INVOICE_MANUAL_DETAIL: (id: string | number) => `/api/invoices/manual/${id}`,
+  INVOICE_MANUAL_UPDATE: (id: string | number) => `/api/invoices/manual/${id}`,
+  INVOICE_MANUAL_PAY: (id: string | number) => `/api/invoices/manual/${id}/pay`,
+  INVOICE_MANUAL_DELETE_PAYMENT: (invoiceId: string | number, paymentId: string | number) => `/api/invoices/manual/${invoiceId}/payments/${paymentId}`,
+  INVOICE_MANUAL_UPDATE_PAYMENT: (invoiceId: string | number, paymentId: string | number) => `/api/invoices/manual/${invoiceId}/payments/${paymentId}`,
   INVOICE_BY_ID: (id: string) => `/api/invoices/${id}`,
   GENERATE_INVOICE: (id: string) => `/api/invoices/${id}/generate`,
   REGENERATE_INVOICE: (id: string) => `/api/invoices/${id}/generate`,
@@ -251,6 +256,9 @@ export const API_ENDPOINTS = {
   INVOICE_PAY: (id: string) => `/api/invoices/${id}/pay`,
   DOWNLOAD_INVOICE: (id: string) => `/api/invoices/${id}/download`,
   BACKFILL_INVOICE_STATUS: '/api/invoices/backfill-status',
+  INVOICE_MERGE: '/api/invoices/merge',
+  INVOICE_MERGE_PREVIEW: '/api/invoices/merge/preview',
+  INVOICE_MERGE_FROM_BOOKINGS: '/api/invoices/merge/from-bookings',
 
   // Booking Service Items (visa, transportasi, lainnya)
   BOOKING_SERVICE_ITEMS: '/api/booking-service-items',
@@ -302,4 +310,26 @@ export const API_ENDPOINTS = {
   TRANSPORTATION_BY_ID: (id: string | number) => `/api/transportation/${id}`,
   TRANSPORTATION_INVOICE: (id: string | number) => `/api/transportation/${id}/invoice`,
   TRANSPORTATION_RECEIPT: (id: string | number) => `/api/transportation/${id}/receipt`,
+  TRANSPORTATION_BILLING: (id: string | number) => `/api/transportation/${id}/billing`,
+  TRANSPORTATION_PAY: (id: string | number) => `/api/transportation/${id}/pay`,
+  TRANSPORTATION_DELETE_PAYMENT: (id: string | number, paymentId: string | number) => `/api/transportation/${id}/payments/${paymentId}`,
+
+  // Exchange Rates — SAR
+  EXCHANGE_RATE_SAR_IDR: '/api/exchange-rates/SAR-IDR',
+  EXCHANGE_RATE_SAR_IDR_CONVERT: (amount: number) => `/api/exchange-rates/SAR-IDR/convert?amount=${amount}`,
+  EXCHANGE_RATE_SAR_IDR_REFRESH: '/api/exchange-rates/SAR-IDR/refresh',
+  EXCHANGE_RATE_SAR_IDR_MANUAL: '/api/exchange-rates/SAR-IDR/manual',
+  EXCHANGE_RATE_SAR_IDR_STATUS: '/api/exchange-rates/SAR-IDR/status',
+
+  // Exchange Rates — USD
+  EXCHANGE_RATE_USD_IDR: '/api/exchange-rates/USD-IDR',
+  EXCHANGE_RATE_USD_IDR_CONVERT: (amount: number) => `/api/exchange-rates/USD-IDR/convert?amount=${amount}`,
+  EXCHANGE_RATE_USD_IDR_REFRESH: '/api/exchange-rates/USD-IDR/refresh',
+  EXCHANGE_RATE_USD_IDR_MANUAL: '/api/exchange-rates/USD-IDR/manual',
+  EXCHANGE_RATE_USD_IDR_STATUS: '/api/exchange-rates/USD-IDR/status',
+
+  // Invoice Terms Settings
+  INVOICE_TERMS_SETTINGS: '/api/invoice-terms-settings',
+  INVOICE_TERMS_SETTING_BY_TYPE: (type: string) => `/api/invoice-terms-settings/${type}`,
+  INVOICE_TERMS_SETTING_RESET: (type: string) => `/api/invoice-terms-settings/${type}/reset`,
 } as const;

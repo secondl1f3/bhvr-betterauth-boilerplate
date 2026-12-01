@@ -12,7 +12,9 @@ import { useInvoice, usePayInvoice, type Invoice } from "@/lib/queries/invoices"
 import { useReceiptsByBooking, useGenerateReceipt } from "@/lib/queries/receipts";
 import { useRegenerateInvoice } from "@/lib/queries/bookings";
 import { authService } from "@/lib/auth";
-import { FileText, Download, Banknote, CalendarDays, Loader2, Info, MessageCircle, ArrowLeft, RefreshCw, Receipt } from "lucide-react";
+import { apiClient } from "@/lib/api";
+import { SendEmailModal } from "@/components/modals/SendEmailModal";
+import { FileText, Download, Banknote, CalendarDays, Loader2, Info, MessageCircle, Mail, ArrowLeft, RefreshCw, Receipt, Edit } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/invoice-detail")({
@@ -134,6 +136,8 @@ function InvoiceDetailPage() {
     amount: "",
     referenceNumber: "",
     description: "",
+    sendEmail: false,
+    sendWhatsApp: false,
   });
 
   // Admin check
@@ -203,18 +207,42 @@ function InvoiceDetailPage() {
         amount: amt,
         referenceNumber: payForm.referenceNumber || undefined,
         description: payForm.description || undefined,
+        sendEmail: payForm.sendEmail,
+        sendWhatsApp: payForm.sendWhatsApp,
       });
       setPayForm({
         method: "cash",
         amount: "",
         referenceNumber: "",
         description: "",
+        sendEmail: false,
+        sendWhatsApp: false,
       });
       toast.success("Payment recorded successfully");
     } catch (err) {
       console.error("Failed to record payment:", err);
       const msg = err instanceof Error ? err.message : "An unexpected error occurred";
       toast.error(msg);
+    }
+  };
+
+  const [isSendingEmail, setIsSendingEmail] = useState(false);
+  const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
+
+  const handleConfirmSendInvoiceEmail = async ({ email, updateClientEmail }: { email: string; updateClientEmail: boolean }) => {
+    if (!invoice) return;
+    setIsSendingEmail(true);
+    try {
+      const res = await apiClient.post<{ success: boolean; message?: string }>(
+        `/api/invoices/${invoice.id}/send-email`,
+        { invoiceNumber: invoice.number, email, updateClientEmail }
+      );
+      toast.success(res.message || `Email invoice berhasil dikirim ke ${email}`);
+      setIsEmailModalOpen(false);
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal mengirim email invoice");
+    } finally {
+      setIsSendingEmail(false);
     }
   };
 
@@ -286,7 +314,17 @@ function InvoiceDetailPage() {
               <Download className="h-4 w-4 mr-2 text-zinc-500" />
               Download PDF
             </Button>
-            {isAdmin && (
+            {(invoice.number.startsWith('INV-MAN-') || invoice.number.startsWith('INV-MRG-')) && (
+              <Button
+                variant="outline"
+                onClick={() => navigate({ to: `/create-manual-invoice?id=${invoice.id}` as any })}
+                className="h-9 px-3.5 border-zinc-200 text-zinc-700 hover:bg-zinc-50 hover:text-[#111111] flex items-center rounded-md text-xs font-semibold transition-colors bg-white shadow-none"
+              >
+                <Edit className="h-4 w-4 mr-2 text-zinc-500" />
+                Edit Invoice
+              </Button>
+            )}
+            {isAdmin && !invoice.number.startsWith('INV-MAN-') && !invoice.number.startsWith('INV-MRG-') && (
               <Button 
                 variant="outline" 
                 onClick={async () => {
@@ -308,6 +346,16 @@ function InvoiceDetailPage() {
                 Regenerate
               </Button>
             )}
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setIsEmailModalOpen(true)}
+              disabled={isSendingEmail}
+              className="h-9 px-3.5 border-zinc-300 text-zinc-900 hover:bg-zinc-100 flex items-center rounded-md text-xs font-semibold transition-colors bg-white shadow-none cursor-pointer"
+            >
+              <Mail className="h-4 w-4 mr-2 text-zinc-700" />
+              Kirim Email
+            </Button>
             <Button 
               variant="outline" 
               onClick={handleShareWhatsApp}
@@ -562,6 +610,39 @@ function InvoiceDetailPage() {
                   />
                 </div>
 
+                {/* Notification delivery checkboxes */}
+                <div className="bg-zinc-50 border border-zinc-200/80 rounded-lg p-3 space-y-2">
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block">
+                    Kirim Konfirmasi Pembayaran (Opsional)
+                  </label>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center space-x-2.5 cursor-pointer text-xs font-medium text-zinc-700 hover:text-zinc-950">
+                      <input
+                        type="checkbox"
+                        checked={payForm.sendEmail}
+                        onChange={(e) => setPayForm((prev) => ({ ...prev, sendEmail: e.target.checked }))}
+                        className="h-4 w-4 rounded border-gray-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                      />
+                      <span className="flex items-center gap-1.5">
+                        <Mail className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>Kirim konfirmasi via <strong>Email</strong></span>
+                      </span>
+                    </label>
+                    <label className="flex items-center space-x-2.5 cursor-pointer text-xs font-medium text-zinc-700 hover:text-zinc-950">
+                      <input
+                        type="checkbox"
+                        checked={payForm.sendWhatsApp}
+                        onChange={(e) => setPayForm((prev) => ({ ...prev, sendWhatsApp: e.target.checked }))}
+                        className="h-4 w-4 rounded border-gray-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                      />
+                      <span className="flex items-center gap-1.5">
+                        <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
+                        <span>Kirim konfirmasi via <strong>WhatsApp</strong></span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
                 <div className="flex justify-end pt-2">
                   <Button 
                     type="submit" 
@@ -587,6 +668,17 @@ function InvoiceDetailPage() {
           </div>
         </div>
       </div>
+
+      <SendEmailModal
+        isOpen={isEmailModalOpen}
+        onClose={() => setIsEmailModalOpen(false)}
+        title="Kirim Email Invoice"
+        documentLabel={invoice.number}
+        recipientName={invoice.clientName}
+        defaultEmail={invoice.clientEmail || ""}
+        isSending={isSendingEmail}
+        onConfirm={handleConfirmSendInvoiceEmail}
+      />
     </PageLayout>
   );
 }

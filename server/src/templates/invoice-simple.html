@@ -61,8 +61,10 @@
     <!-- Header -->
     <div class="cs-flex cs-justify-between cs-align-start cs-mb-6">
       <div>
-        <img src="data:image/png;base64,{{logoBase64}}" alt="Musafirin Logo" class="cs-logo-img" style="height: 60px; width: auto; margin-bottom: 8px;">
-        <!-- <p class="cs-text-sm cs-text-gray-500">Hotel Booking Invoice</p> -->
+        <img src="data:image/png;base64,{{logoBase64}}" alt="Musafirin Logo" class="cs-logo-img" style="height: 60px; width: auto; margin-bottom: 6px;">
+        {{#if brandTagline}}
+        <p class="cs-text-xs cs-text-gray-500 cs-mb-0">{{brandTagline}}</p>
+        {{/if}}
       </div>
       <div class="cs-text-right">
         <div class="cs-badge">Invoice</div>
@@ -172,6 +174,14 @@
             {{grandTotal}}
           </td>
         </tr>
+        {{#if hasExchangeRate}}
+        <tr>
+          <td class="cs-label" style="font-weight:700; color:#1a56db">Total (IDR)</td>
+          <td class="cs-value" style="font-weight:700; color:#1a56db">
+            {{grandTotalIdr}}
+          </td>
+        </tr>
+        {{/if}}
         <tr>
           <td class="cs-label">Terbayar</td>
           <td class="cs-value">
@@ -186,6 +196,14 @@
             {{balanceDue}}
           </td>
         </tr>
+        {{#if hasExchangeRate}}
+        <tr>
+          <td class="cs-label" style="color:#1a56db">Sisa Tagihan (IDR)</td>
+          <td class="cs-value" style="color:#1a56db">
+            {{balanceDueIdr}}
+          </td>
+        </tr>
+        {{/if}}
       </table>
     </div>
 
@@ -197,18 +215,15 @@
         <p class="cs-mb-1">Atas Nama: <span class="cs-font-semibold">{{bank.accountName}}</span> | No. Rek: <span class="cs-font-semibold">{{bank.accountNumberOrIBAN}}</span></p>
         <p class="cs-mb-1">2. Kirim bukti ke {{billingContact.email}} / WA {{billingContact.phone}} dengan nomor invoice.</p>
         <p>3. Biaya bank ditanggung pembayar.</p>
-        <p>Note: Kurs SAR update tiap hari mengikuti: https://www.bca.co.id/id/informasi/kurs. Bank Notes - Jual SAR</p>
+        <p>Note: Kurs SAR update tiap hari mengikuti: https://www.bca.co.id/id/informasi/kurs. Bank Notes - Jual SAR{{#if hasExchangeRate}} (1 SAR = Rp {{exchangeRateValue}}){{/if}}</p>
       </div>
     </div>
 
     <!-- Terms & Conditions -->
     <div class="cs-info-card">
-      <h3 class="cs-text-lg cs-font-bold cs-text-gray-800 cs-mb-2">Ketentuan Pemesanan</h3>
+      <h3 class="cs-text-lg cs-font-bold cs-text-gray-800 cs-mb-2">{{termsTitle}}</h3>
       <div class="cs-text-gray-600 cs-text-sm">
-        <p class="cs-mb-1">• Pemesanan <span class="cs-font-semibold">terkonfirmasi</span> setelah Full Payment.</p>
-        <p class="cs-mb-1">• <span class="cs-font-semibold">Pembatalan:</span> Pesanan ini tidak dapat di batalkan dan di refund.</p>
-        <p class="cs-mb-1">• Check-in: {{terms.policyCheckInTime}} | Check-out: {{terms.policyCheckOutTime}}.</p>
-        <p>• Perubahan/permintaan khusus tergantung ketersediaan. Harga dapat berubah sebelum pelunasan.</p>
+        {{termsHtml}}
       </div>
     </div>
 

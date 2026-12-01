@@ -6,6 +6,7 @@ import type { NewServiceOrder, NewServiceOrderInvoice, ServiceOrderInvoice, NewS
 import { requireAdmin, requireAdminOrFinance, requireFinance } from '../middleware/auth';
 import { generateServiceOrderNumber, generateServiceOrderInvoicePDF, generateServiceOrderInvoiceNumber, uploadToMinio, generateServiceOrderReceiptPDF } from '../utils/pdf';
 import { notifyAdminNewBooking } from '../lib/notification';
+import { notificationService } from '../services/NotificationService';
 
 const serviceOrderRoutes = new Hono();
 
@@ -73,15 +74,41 @@ serviceOrderRoutes.post('/', requireAdmin, async (c) => {
 
     const clientId = parseInt(String(body.clientId));
     const totalPeople = parseInt(String(body.totalPeople));
-    const unitPriceUSD = parseFloat(String(body.unitPriceUSD));
     const exchangeRateToSAR = body.exchangeRateToSAR ? parseFloat(String(body.exchangeRateToSAR)) : 3.75;
+
+    // Normalize itemized bundle/add-on items (e.g. Visa + SISKOPATUH and/or BRN)
+    const meta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : null;
+    let unitPriceUSD = parseFloat(String(body.unitPriceUSD));
+    let totalPriceUSD = 0;
+
+    if (Array.isArray(meta?.bundleItems) && meta.bundleItems.length > 0) {
+      const normalizedBundleItems = meta.bundleItems.map((item: any) => {
+        const pax = parseInt(String(item.pax ?? totalPeople)) || totalPeople;
+        const itemUnitPrice = parseFloat(String(item.unitPriceUSD ?? 0)) || 0;
+        const lineTotalUSD = +(itemUnitPrice * pax).toFixed(2);
+        return {
+          productType: item.productType,
+          name: item.name,
+          description: item.description || undefined,
+          pax,
+          unitPriceUSD: itemUnitPrice,
+          lineTotalUSD,
+        };
+      });
+      meta.bundleItems = normalizedBundleItems;
+      totalPriceUSD = +normalizedBundleItems.reduce((sum: number, item: any) => sum + item.lineTotalUSD, 0).toFixed(2);
+      unitPriceUSD = totalPeople > 0 ? +(totalPriceUSD / totalPeople).toFixed(2) : totalPriceUSD;
+    } else {
+      if (isNaN(unitPriceUSD)) {
+        return c.json({ error: 'Numeric fields must be valid numbers' }, 400);
+      }
+      totalPriceUSD = +(unitPriceUSD * totalPeople).toFixed(2);
+    }
 
     if (isNaN(clientId) || isNaN(totalPeople) || isNaN(unitPriceUSD) || isNaN(exchangeRateToSAR)) {
       return c.json({ error: 'Numeric fields must be valid numbers' }, 400);
     }
 
-    // Compute totals
-    const totalPriceUSD = +(unitPriceUSD * totalPeople).toFixed(2);
     const totalPriceSAR = +(totalPriceUSD * exchangeRateToSAR).toFixed(2);
 
     const number = generateServiceOrderNumber();
@@ -102,7 +129,7 @@ serviceOrderRoutes.post('/', requireAdmin, async (c) => {
       departureDate: new Date(body.departureDate),
       returnDate: new Date(body.returnDate),
       notes: body.notes || null,
-      meta: body.meta || null,
+      meta,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -173,32 +200,54 @@ serviceOrderRoutes.patch('/:id', requireAdmin, async (c) => {
     const updates: any = { ...body };
     let shouldRecalc = false;
 
-    if (body.totalPeople !== undefined || body.unitPriceUSD !== undefined || body.exchangeRateToSAR !== undefined) {
+    if (body.totalPeople !== undefined || body.unitPriceUSD !== undefined || body.exchangeRateToSAR !== undefined || body.productType !== undefined || body.meta !== undefined) {
       shouldRecalc = true;
     }
 
     if (shouldRecalc) {
-      // Fetch current order
       const existing = await db.select().from(serviceOrders).where(eq(serviceOrders.id, id)).limit(1);
       if (!existing.length) return c.json({ error: 'Service order not found' }, 404);
       const current = existing[0]!;
 
+      const effectiveProductType = body.productType ?? current.productType;
       const totalPeople = body.totalPeople !== undefined ? parseInt(String(body.totalPeople)) : Number(current.totalPeople);
-      const unitPriceUSD = body.unitPriceUSD !== undefined ? parseFloat(String(body.unitPriceUSD)) : Number(current.unitPriceUSD);
       const exchangeRateToSAR = body.exchangeRateToSAR !== undefined ? parseFloat(String(body.exchangeRateToSAR)) : Number(current.exchangeRateToSAR);
+      const effectiveMeta = body.meta !== undefined ? body.meta : current.meta;
+
+      let unitPriceUSD = body.unitPriceUSD !== undefined ? parseFloat(String(body.unitPriceUSD)) : Number(current.unitPriceUSD);
+      let totalPriceUSD = 0;
+
+      if (Array.isArray((effectiveMeta as any)?.bundleItems) && (effectiveMeta as any).bundleItems.length > 0) {
+        const normalizedBundleItems = (effectiveMeta as any).bundleItems.map((item: any) => {
+          const pax = parseInt(String(item.pax ?? totalPeople)) || totalPeople;
+          const itemUnitPrice = parseFloat(String(item.unitPriceUSD ?? 0)) || 0;
+          return {
+            productType: item.productType,
+            name: item.name,
+            description: item.description || undefined,
+            pax,
+            unitPriceUSD: itemUnitPrice,
+            lineTotalUSD: +(itemUnitPrice * pax).toFixed(2),
+          };
+        });
+        updates.meta = { ...(effectiveMeta as any), bundleItems: normalizedBundleItems };
+        totalPriceUSD = +normalizedBundleItems.reduce((sum: number, item: any) => sum + item.lineTotalUSD, 0).toFixed(2);
+        unitPriceUSD = totalPeople > 0 ? +(totalPriceUSD / totalPeople).toFixed(2) : totalPriceUSD;
+      } else {
+        totalPriceUSD = +(unitPriceUSD * totalPeople).toFixed(2);
+      }
 
       if (isNaN(totalPeople) || isNaN(unitPriceUSD) || isNaN(exchangeRateToSAR)) {
         return c.json({ error: 'Numeric fields must be valid numbers' }, 400);
       }
 
-      const totalPriceUSD = +(unitPriceUSD * totalPeople).toFixed(2);
       const totalPriceSAR = +(totalPriceUSD * exchangeRateToSAR).toFixed(2);
 
       updates.totalPeople = totalPeople;
-      updates.unitPriceUSD = unitPriceUSD;
-      updates.exchangeRateToSAR = exchangeRateToSAR;
-      updates.totalPriceUSD = totalPriceUSD;
-      updates.totalPriceSAR = totalPriceSAR;
+      updates.unitPriceUSD = unitPriceUSD.toString();
+      updates.exchangeRateToSAR = exchangeRateToSAR.toString();
+      updates.totalPriceUSD = totalPriceUSD.toString();
+      updates.totalPriceSAR = totalPriceSAR.toString();
     }
 
     if (updates.departureDate) updates.departureDate = new Date(updates.departureDate);
@@ -309,6 +358,8 @@ serviceOrderRoutes.post('/:id/generate-invoice', requireAdminOrFinance, async (c
         departureDate: serviceOrders.departureDate,
         returnDate: serviceOrders.returnDate,
         notes: serviceOrders.notes,
+        meta: serviceOrders.meta,
+        servicePackage: serviceOrders.servicePackage,
         createdAt: serviceOrders.createdAt,
         clientName: clients.name,
         clientEmail: clients.email,
@@ -347,8 +398,8 @@ serviceOrderRoutes.post('/:id/generate-invoice', requireAdminOrFinance, async (c
     const newInvoice: NewServiceOrderInvoice = {
       number: invoiceNumber,
       serviceOrderId: serviceOrderId,
-      amount: serviceOrder.totalPriceSAR,
-      currency: 'SAR',
+      amount: (serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR).toString(),
+      currency: serviceOrder.currency || 'USD',
       issueDate: issueDate,
       dueDate: dueDate,
       status: 'draft',
@@ -364,21 +415,27 @@ serviceOrderRoutes.post('/:id/generate-invoice', requireAdminOrFinance, async (c
     try {
       // Create invoice object for PDF generation
       const invoiceForPDF = {
+        id: insertedInvoice!.id,
         number: invoiceNumber,
-        amount: parseFloat(serviceOrder.totalPriceSAR),
-        currency: 'SAR',
+        amount: parseFloat(serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR),
+        paidAmount: 0,
+        currency: serviceOrder.currency || 'USD',
         status: 'draft' as const,
         pdfUrl: null,
       };
 
-      // Create service order object for PDF generation
       const serviceOrderForPDF = {
         id: serviceOrder.id,
         number: serviceOrder.number,
         productType: serviceOrder.productType,
         status: serviceOrder.status,
-        totalAmount: parseFloat(serviceOrder.totalPriceSAR),
+        groupLeaderName: serviceOrder.groupLeaderName,
+        servicePackage: serviceOrder.servicePackage,
+        unitPriceUSD: serviceOrder.unitPriceUSD,
+        totalPriceUSD: serviceOrder.totalPriceUSD,
+        totalAmount: parseFloat(serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR),
         totalPeople: serviceOrder.totalPeople,
+        meta: serviceOrder.meta,
         createdAt: serviceOrder.createdAt,
       };
 
@@ -409,6 +466,30 @@ serviceOrderRoutes.post('/:id/generate-invoice', requireAdminOrFinance, async (c
     } catch (pdfError) {
       console.error('Failed to generate/upload PDF, but invoice was created in DB:', pdfError);
       // Proceed returning the insertedInvoice with null pdfUrl
+    }
+
+    // Optional client invoice notification
+    const invoiceChannels: ('email' | 'whatsapp')[] = [];
+    if (body.sendEmail) invoiceChannels.push('email');
+    if (body.sendWhatsApp) invoiceChannels.push('whatsapp');
+
+    if (invoiceChannels.length > 0) {
+      const recipientName = serviceOrder.clientName || serviceOrder.groupLeaderName || 'Pelanggan Musafirin';
+      const recipientPhone = serviceOrder.clientPhone || serviceOrder.groupLeaderPhone || undefined;
+      const recipientEmail = serviceOrder.clientEmail || undefined;
+
+      notificationService.sendInvoice({
+        clientId: serviceOrder.clientId || undefined,
+        invoiceNumber: insertedInvoice!.number,
+        recipientName,
+        recipientEmail,
+        recipientPhone,
+        totalAmount: insertedInvoice!.amount || serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR,
+        currency: insertedInvoice!.currency || serviceOrder.currency || 'USD',
+        dueDate,
+        issueDate,
+        channels: invoiceChannels,
+      }).catch((err) => console.error('[NotificationService] Error sending service order invoice notification:', err));
     }
 
     return c.json({
@@ -490,6 +571,8 @@ serviceOrderRoutes.post('/:id/regenerate-invoice', requireAdminOrFinance, async 
         departureDate: serviceOrders.departureDate,
         returnDate: serviceOrders.returnDate,
         notes: serviceOrders.notes,
+        meta: serviceOrders.meta,
+        servicePackage: serviceOrders.servicePackage,
         createdAt: serviceOrders.createdAt,
         clientName: clients.name,
         clientEmail: clients.email,
@@ -526,7 +609,7 @@ serviceOrderRoutes.post('/:id/regenerate-invoice', requireAdminOrFinance, async 
         .where(eq(serviceOrderInvoicePayments.invoiceId, existingInvoice.id));
 
       totalPaid = payments.reduce((acc, p) => acc + parseFloat(p.amount || '0'), 0);
-      const totalAmount = parseFloat(serviceOrder.totalPriceSAR || '0');
+      const totalAmount = parseFloat(serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR || '0');
 
       let invoiceStatus: 'draft' | 'sent' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled' = existingInvoice.status;
       if (totalPaid >= totalAmount && totalAmount > 0) {
@@ -541,9 +624,10 @@ serviceOrderRoutes.post('/:id/regenerate-invoice', requireAdminOrFinance, async 
       const [updatedInvoice] = await db
         .update(serviceOrderInvoices)
         .set({
-          amount: serviceOrder.totalPriceSAR,
+          amount: (serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR).toString(),
           paidAmount: totalPaid.toFixed(2),
           status: invoiceStatus,
+          currency: serviceOrder.currency || existingInvoice.currency || 'USD',
           issueDate,
           dueDate,
           updatedAt: new Date(),
@@ -561,9 +645,9 @@ serviceOrderRoutes.post('/:id/regenerate-invoice', requireAdminOrFinance, async 
       const newInvoice: NewServiceOrderInvoice = {
         number: invoiceNumber,
         serviceOrderId: serviceOrderId,
-        amount: serviceOrder.totalPriceSAR,
+        amount: (serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR).toString(),
         paidAmount: '0.00',
-        currency: 'SAR',
+        currency: serviceOrder.currency || 'USD',
         issueDate: issueDate,
         dueDate: dueDate,
         status: 'draft',
@@ -582,22 +666,27 @@ serviceOrderRoutes.post('/:id/regenerate-invoice', requireAdminOrFinance, async 
     try {
       // Create invoice object for PDF generation
       const invoiceForPDF = {
+        id: targetInvoice.id,
         number: targetInvoice.number,
         amount: parseFloat(targetInvoice.amount),
         paidAmount: targetInvoice.paidAmount,
-        currency: targetInvoice.currency,
+        currency: targetInvoice.currency || serviceOrder.currency || 'USD',
         status: targetInvoice.status,
         pdfUrl: null,
       };
 
-      // Create service order object for PDF generation
       const serviceOrderForPDF = {
         id: serviceOrder.id,
         number: serviceOrder.number,
         productType: serviceOrder.productType,
         status: serviceOrder.status,
-        totalAmount: parseFloat(serviceOrder.totalPriceSAR),
+        groupLeaderName: serviceOrder.groupLeaderName,
+        servicePackage: serviceOrder.servicePackage,
+        unitPriceUSD: serviceOrder.unitPriceUSD,
+        totalPriceUSD: serviceOrder.totalPriceUSD,
+        totalAmount: parseFloat(serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR),
         totalPeople: serviceOrder.totalPeople,
+        meta: serviceOrder.meta,
         createdAt: serviceOrder.createdAt,
       };
 
@@ -627,6 +716,31 @@ serviceOrderRoutes.post('/:id/regenerate-invoice', requireAdminOrFinance, async 
       targetInvoice.pdfUrl = pdfUrl;
     } catch (pdfError) {
       console.error('Failed to regenerate/upload PDF, but invoice was updated in DB:', pdfError);
+    }
+
+    // Optional client invoice notification
+    const bodyObj = await c.req.json().catch(() => ({}));
+    const invoiceChannels: ('email' | 'whatsapp')[] = [];
+    if (bodyObj.sendEmail) invoiceChannels.push('email');
+    if (bodyObj.sendWhatsApp) invoiceChannels.push('whatsapp');
+
+    if (invoiceChannels.length > 0) {
+      const recipientName = serviceOrder.clientName || serviceOrder.groupLeaderName || 'Pelanggan Musafirin';
+      const recipientPhone = serviceOrder.clientPhone || serviceOrder.groupLeaderPhone || undefined;
+      const recipientEmail = serviceOrder.clientEmail || undefined;
+
+      notificationService.sendInvoice({
+        clientId: serviceOrder.clientId || undefined,
+        invoiceNumber: targetInvoice.number,
+        recipientName,
+        recipientEmail,
+        recipientPhone,
+        totalAmount: targetInvoice.amount || serviceOrder.totalPriceUSD || serviceOrder.totalPriceSAR,
+        currency: targetInvoice.currency || serviceOrder.currency || 'USD',
+        dueDate: targetInvoice.dueDate,
+        issueDate: targetInvoice.issueDate,
+        channels: invoiceChannels,
+      }).catch((err) => console.error('[NotificationService] Error sending service order invoice notification:', err));
     }
 
     return c.json({
@@ -792,7 +906,7 @@ serviceOrderRoutes.post('/:id/receipt', requireAdminOrFinance, async (c) => {
     const receiptNumber = `SOR-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
 
     // Total should be from invoice if exists, else order
-    const totalDue = invoiceData ? Number(invoiceData.amount) : Number(orderReq.totalPriceSAR || 0);
+    const totalDue = invoiceData ? Number(invoiceData.amount) : Number(orderReq.totalPriceUSD || orderReq.totalPriceSAR || 0);
     const prevPaid = invoiceData ? Number(invoiceData.paidAmount || 0) : 0;
     // For this specific receipt, it prints the current payment amount
     const balanceDue = Math.max(0, totalDue - (prevPaid + paymentAmount));
@@ -803,7 +917,7 @@ serviceOrderRoutes.post('/:id/receipt', requireAdminOrFinance, async (c) => {
       totalAmount: totalDue.toString(),
       paidAmount: paymentAmount.toString(), // The receipt reflects THIS payment
       balanceDue: balanceDue.toString(),
-      currency: 'SAR',
+      currency: invoiceData?.currency || orderReq.currency || 'USD',
       payerName: clientReq.name || 'Unknown',
       pdfUrl: '', // To be filled after upload
     };
@@ -887,7 +1001,7 @@ serviceOrderRoutes.get('/:id/billing', requireAdminOrFinance, async (c) => {
       .orderBy(desc(serviceOrderReceipts.createdAt));
 
     // Summary calculations
-    const totalAmount = invoice ? parseFloat(invoice.amount) : parseFloat(order.totalPriceSAR);
+    const totalAmount = invoice ? parseFloat(invoice.amount) : parseFloat(order.totalPriceUSD || order.totalPriceSAR || '0');
     const paidAmount = invoice ? parseFloat(invoice.paidAmount || '0') : 0;
     const remainingBalance = Math.max(0, totalAmount - paidAmount);
     const isOrderPaidFull = paidAmount >= totalAmount && totalAmount > 0;
@@ -962,7 +1076,7 @@ serviceOrderRoutes.get('/:id/billing', requireAdminOrFinance, async (c) => {
           paidAmount,
           remainingBalance,
           paymentStatus,
-          currency: 'SAR',
+          currency: invoice?.currency || order.currency || 'USD',
           clientDepositBalance: parseFloat(clientDepositBalance) || 0,
         },
       }
@@ -1029,9 +1143,9 @@ serviceOrderRoutes.post('/:id/pay', requireAdminOrFinance, async (c) => {
         .values({
           number: invoiceNumber,
           serviceOrderId: id,
-          amount: order.totalPriceSAR,
+          amount: (order.totalPriceUSD || order.totalPriceSAR).toString(),
           paidAmount: '0.00',
-          currency: 'SAR',
+          currency: order.currency || 'USD',
           issueDate,
           dueDate,
           status: 'draft',
@@ -1043,9 +1157,11 @@ serviceOrderRoutes.post('/:id/pay', requireAdminOrFinance, async (c) => {
       // Background attempt to generate invoice PDF
       try {
         const invoiceForPDF = {
+          id: invoice.id,
           number: invoiceNumber,
-          amount: parseFloat(order.totalPriceSAR),
-          currency: 'SAR',
+          amount: parseFloat(order.totalPriceUSD || order.totalPriceSAR),
+          paidAmount: invoice.paidAmount,
+          currency: invoice.currency || order.currency || 'USD',
           status: 'draft' as const,
           pdfUrl: null,
         };
@@ -1150,7 +1266,7 @@ serviceOrderRoutes.post('/:id/pay', requireAdminOrFinance, async (c) => {
         .values({
           invoiceId: invoice!.id,
           amount: effectivePayAmount.toString(),
-          currency: 'SAR',
+          currency: invoice!.currency || order.currency || 'USD',
           method,
           referenceNumber: referenceNumber || (method === 'deposit' ? `DEP-${Date.now()}` : `PAY-${Date.now()}`),
           paidAt: new Date(),
@@ -1232,7 +1348,7 @@ serviceOrderRoutes.post('/:id/pay', requireAdminOrFinance, async (c) => {
           totalAmount: totalInvoiceAmount.toString(),
           paidAmount: paymentResult.effectivePayAmount.toString(),
           balanceDue: paymentResult.newRemaining.toString(),
-          currency: 'SAR',
+          currency: invoice.currency || order.currency || 'USD',
           payerName: client?.name || order.groupLeaderName || 'Unknown',
           pdfUrl: '',
           meta: {
@@ -1269,6 +1385,33 @@ serviceOrderRoutes.post('/:id/pay', requireAdminOrFinance, async (c) => {
       } catch (receiptErr) {
         console.error('Error auto-generating receipt PDF:', receiptErr);
       }
+    }
+
+    // Optional client payment confirmation notification
+    const payChannels: ('email' | 'whatsapp')[] = [];
+    if (body?.sendEmail) payChannels.push('email');
+    if (body?.sendWhatsApp) payChannels.push('whatsapp');
+
+    if (payChannels.length > 0) {
+      const recipientName = client?.name || order.groupLeaderName || 'Pelanggan Musafirin';
+      const recipientPhone = client?.phone || order.groupLeaderPhone || undefined;
+      const recipientEmail = client?.email || undefined;
+
+      notificationService.sendPaymentConfirmation({
+        orderCode: order.number,
+        orderTitle: `Visa Umrah (${order.productType || 'Layanan'})`,
+        paymentId: paymentResult.payment.referenceNumber ?? undefined,
+        amount: paymentResult.effectivePayAmount,
+        currency: invoice.currency || order.currency || 'USD',
+        method,
+        terminLabel: paymentResult.terminLabel,
+        remainingBalance: paymentResult.newRemaining,
+        recipientName,
+        recipientEmail,
+        recipientPhone,
+        paymentStatus: paymentResult.isPaidFull ? 'paid' : 'partial',
+        channels: payChannels,
+      }).catch((err) => console.error('[NotificationService] Error sending SO payment confirmation:', err));
     }
 
     return c.json({

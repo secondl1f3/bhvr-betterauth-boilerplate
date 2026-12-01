@@ -52,6 +52,13 @@ export async function ensureTablesExist() {
         END IF;
       END $$;
     `;
+    await client`
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'service_order_product') THEN
+          ALTER TYPE service_order_product ADD VALUE IF NOT EXISTS 'visa_siskopatuh';
+        END IF;
+      END $$;
+    `;
 
     // 2. manual_invoices
     await client`
@@ -73,6 +80,51 @@ export async function ensureTablesExist() {
         items JSONB NOT NULL,
         notes TEXT,
         pdf_url TEXT,
+        meta JSONB,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `;
+
+    await client`
+      ALTER TABLE manual_invoices ADD COLUMN IF NOT EXISTS meta JSONB;
+    `;
+
+    // 2b. manual_invoice_payments
+    await client`
+      CREATE TABLE IF NOT EXISTS manual_invoice_payments (
+        id SERIAL PRIMARY KEY,
+        manual_invoice_id INTEGER NOT NULL REFERENCES manual_invoices(id) ON DELETE CASCADE,
+        amount NUMERIC(10, 2) NOT NULL,
+        currency VARCHAR(3) NOT NULL DEFAULT 'SAR',
+        method VARCHAR(50),
+        reference_number VARCHAR(100),
+        paid_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        status deposit_transaction_status NOT NULL DEFAULT 'completed',
+        meta JSONB,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `;
+
+    // 2c. manual_invoice_receipts
+    await client`
+      CREATE TABLE IF NOT EXISTS manual_invoice_receipts (
+        id SERIAL PRIMARY KEY,
+        manual_invoice_id INTEGER NOT NULL REFERENCES manual_invoices(id) ON DELETE CASCADE,
+        payment_id INTEGER REFERENCES manual_invoice_payments(id) ON DELETE SET NULL,
+        number VARCHAR(50) NOT NULL UNIQUE,
+        total_amount NUMERIC(10, 2) NOT NULL,
+        paid_amount NUMERIC(10, 2) NOT NULL,
+        balance_due NUMERIC(10, 2) NOT NULL,
+        currency VARCHAR(3) NOT NULL DEFAULT 'SAR',
+        issue_date TIMESTAMP NOT NULL DEFAULT NOW(),
+        payer_name VARCHAR(255) NOT NULL,
+        payer_email VARCHAR(255),
+        payer_phone VARCHAR(50),
+        payer_address TEXT,
+        pdf_url TEXT,
+        meta JSONB,
         created_at TIMESTAMP NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
@@ -276,6 +328,213 @@ export async function ensureTablesExist() {
         created_at TIMESTAMP NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+    `;
+
+    // Exchange Rates table for BCA SAR→IDR rate history
+    await client`
+      CREATE TABLE IF NOT EXISTS exchange_rates (
+        id SERIAL PRIMARY KEY,
+        base_currency VARCHAR(3) NOT NULL DEFAULT 'SAR',
+        quote_currency VARCHAR(3) NOT NULL DEFAULT 'IDR',
+        rate_type VARCHAR(50) NOT NULL DEFAULT 'BANK_NOTES_SELL',
+        rate NUMERIC(15, 4) NOT NULL,
+        source VARCHAR(50) NOT NULL DEFAULT 'BCA',
+        source_url TEXT,
+        source_updated_at TIMESTAMP,
+        fetched_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `;
+
+    // Add exchange rate snapshot columns to invoices (idempotent)
+    await client`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'invoices' AND column_name = 'exchange_rate') THEN
+          ALTER TABLE invoices ADD COLUMN exchange_rate NUMERIC(15, 4);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'invoices' AND column_name = 'exchange_rate_source') THEN
+          ALTER TABLE invoices ADD COLUMN exchange_rate_source VARCHAR(50);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'invoices' AND column_name = 'exchange_rate_type') THEN
+          ALTER TABLE invoices ADD COLUMN exchange_rate_type VARCHAR(50);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'invoices' AND column_name = 'exchange_rate_source_updated_at') THEN
+          ALTER TABLE invoices ADD COLUMN exchange_rate_source_updated_at TIMESTAMP;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'invoices' AND column_name = 'converted_amount_idr') THEN
+          ALTER TABLE invoices ADD COLUMN converted_amount_idr NUMERIC(15, 0);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'manual_invoices' AND column_name = 'payment_terms') THEN
+          ALTER TABLE manual_invoices ADD COLUMN payment_terms JSONB;
+        END IF;
+      END $$;
+    `;
+
+    // Invoice Terms & Conditions Settings table
+    await client`
+      CREATE TABLE IF NOT EXISTS invoice_terms_settings (
+        id SERIAL PRIMARY KEY,
+        type VARCHAR(50) NOT NULL UNIQUE,
+        name VARCHAR(100) NOT NULL,
+        title VARCHAR(255) NOT NULL DEFAULT 'Ketentuan Pemesanan',
+        check_in_time VARCHAR(20) DEFAULT '16:00',
+        check_out_time VARCHAR(20) DEFAULT '12:00',
+        terms JSONB NOT NULL,
+        notes TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `;
+
+    // Seed default terms settings if table is empty
+    const existingTerms = await client`SELECT COUNT(*)::int as count FROM invoice_terms_settings`;
+    if ((existingTerms[0]?.count ?? 0) === 0) {
+      await client`
+        INSERT INTO invoice_terms_settings (type, name, title, check_in_time, check_out_time, terms)
+        VALUES 
+          (
+            'hotel',
+            'Invoice Hotel & Booking Umum',
+            'Ketentuan Pemesanan',
+            '16:00',
+            '12:00',
+            ${JSON.stringify([
+              "Pemesanan terkonfirmasi setelah Full Payment.",
+              "Pembatalan: Pesanan ini tidak dapat di batalkan dan di refund.",
+              "Check-in: {checkInTime} | Check-out: {checkOutTime}.",
+              "Perubahan/permintaan khusus tergantung ketersediaan. Harga dapat berubah sebelum pelunasan."
+            ])}::jsonb
+          ),
+          (
+            'manual',
+            'Invoice Manual',
+            'Ketentuan Pemesanan',
+            '16:00',
+            '12:00',
+            ${JSON.stringify([
+              "Pemesanan terkonfirmasi setelah pembayaran uang muka / termin disetujui sesuai kesepakatan.",
+              "Pembatalan & Perubahan: Mengikuti ketentuan dan kebijakan layanan terkait yang telah disepakati.",
+              "Pelunasan wajib diselesaikan paling lambat pada tanggal jatuh tempo yang tertera pada invoice."
+            ])}::jsonb
+          ),
+          (
+            'transportation',
+            'Invoice Transportasi',
+            'Syarat & Ketentuan',
+            '16:00',
+            '12:00',
+            ${JSON.stringify([
+              "Pemesanan transportasi terkonfirmasi setelah pembayaran diterima.",
+              "Pembatalan: Mengikuti kebijakan operasional armada.",
+              "Perubahan jadwal mohon konfirmasi maksimal 24 jam sebelum penjemputan.",
+              "Kapasitas bagasi menyesuaikan jenis kendaraan yang dipesan."
+            ])}::jsonb
+          ),
+          (
+            'custom_la',
+            'Invoice Land Arrangement (LA)',
+            'Ketentuan Pemesanan LA',
+            '16:00',
+            '12:00',
+            ${JSON.stringify([
+              "Pemesanan Land Arrangement terkonfirmasi setelah deposit / pembayaran disetujui sesuai invoice.",
+              "Pembatalan & perubahan jadwal mengikuti regulasi otoritas Saudi serta kebijakan pihak hotel/transportasi.",
+              "Pelunasan wajib diselesaikan paling lambat pada tanggal jatuh tempo yang telah disepakati."
+            ])}::jsonb
+          ),
+          (
+            'muthowif',
+            'Invoice Muthowif',
+            'Syarat & Ketentuan Layanan',
+            '16:00',
+            '12:00',
+            ${JSON.stringify([
+              "Jadwal pendampingan Muthowif terkonfirmasi setelah pembayaran atau uang muka diterima.",
+              "Perubahan jadwal mohon dikonfirmasikan paling lambat 24 jam sebelum waktu pelaksanaan kegiatan.",
+              "Biaya akomodasi atau transportasi tambahan di luar paket menjadi tanggungan pihak pemesan."
+            ])}::jsonb
+          ),
+          (
+            'visa',
+            'Invoice Visa Umrah',
+            'Ketentuan Visa',
+            '16:00',
+            '12:00',
+            ${JSON.stringify([
+              "Pemesanan terkonfirmasi setelah pembayaran sesuai jadwal.",
+              "Non-Refundable: Biaya visa/services yang sudah diproses tidak dapat dibatalkan atau dikembalikan.",
+              "Estimasi terbit menyesuaikan antrian & kebijakan otoritas; keterlambatan di luar kendali kami.",
+              "Pastikan paspor & dokumen sesuai persyaratan; kesalahan data menjadi tanggung jawab pemohon.",
+              "Perubahan kebijakan/peraturan dapat terjadi tanpa pemberitahuan sebelumnya."
+            ])}::jsonb
+          )
+        ON CONFLICT (type) DO NOTHING;
+      `;
+      console.log('[DB Bootstrap] Seeded default invoice terms and conditions settings');
+    } else {
+      // Ensure visa exists if table was already populated
+      await client`
+        INSERT INTO invoice_terms_settings (type, name, title, check_in_time, check_out_time, terms)
+        VALUES (
+          'visa',
+          'Invoice Visa Umrah',
+          'Ketentuan Visa',
+          '16:00',
+          '12:00',
+          ${JSON.stringify([
+            "Pemesanan terkonfirmasi setelah pembayaran sesuai jadwal.",
+            "Non-Refundable: Biaya visa/services yang sudah diproses tidak dapat dibatalkan atau dikembalikan.",
+            "Estimasi terbit menyesuaikan antrian & kebijakan otoritas; keterlambatan di luar kendali kami.",
+            "Pastikan paspor & dokumen sesuai persyaratan; kesalahan data menjadi tanggung jawab pemohon.",
+            "Perubahan kebijakan/peraturan dapat terjadi tanpa pemberitahuan sebelumnya."
+          ])}::jsonb
+        )
+        ON CONFLICT (type) DO NOTHING;
+      `;
+    }
+
+    // 12. notification_logs table & voucher columns
+    await client`
+      CREATE TABLE IF NOT EXISTS notification_logs (
+        id SERIAL PRIMARY KEY,
+        booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+        client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
+        type VARCHAR(50) NOT NULL,
+        channel VARCHAR(20) NOT NULL,
+        recipient VARCHAR(255) NOT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        reference_id VARCHAR(100),
+        provider_message_id TEXT,
+        error_message TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        sent_at TIMESTAMP,
+        failed_at TIMESTAMP,
+        metadata JSONB,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `;
+
+    await client`
+      ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS sent_at TIMESTAMP;
+    `;
+    await client`
+      ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS sent_by TEXT;
+    `;
+    await client`
+      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(255);
+    `;
+
+    // Indexes for fast arrival queries & notification lookups
+    await client`
+      CREATE INDEX IF NOT EXISTS idx_bookings_check_in ON bookings(check_in);
+    `;
+    await client`
+      CREATE INDEX IF NOT EXISTS idx_bookings_booking_status ON bookings(booking_status);
+    `;
+    await client`
+      CREATE INDEX IF NOT EXISTS idx_notification_logs_lookup 
+      ON notification_logs(booking_id, type, channel, reference_id);
     `;
 
     console.log('[DB Bootstrap] Schema check & auto-sync verified successfully');

@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
 import { eq, desc, sql } from 'drizzle-orm';
 import { db } from '../db';
-import { receipts, bookings, clients, invoices, transportationReceipts, transportationInvoices, transportationBookings, serviceOrderReceipts, serviceOrderInvoices, serviceOrders, customLaReceipts, customLaInvoices, customLaRequests, muthowifReceipts, muthowifInvoices, muthowifBookings } from '../db/schema';
+import { receipts, bookings, clients, invoices, transportationReceipts, transportationInvoices, transportationBookings, serviceOrderReceipts, serviceOrderInvoices, serviceOrders, customLaReceipts, customLaInvoices, customLaRequests, muthowifReceipts, muthowifInvoices, muthowifBookings, manualInvoiceReceipts, manualInvoices } from '../db/schema';
 import { requireAdminOrFinance } from '../middleware/auth';
 import { ReceiptService } from '../services/ReceiptService';
+import { notificationService } from '../services/NotificationService';
 
 const receiptRoutes = new Hono();
 const receiptService = new ReceiptService();
@@ -134,13 +135,37 @@ receiptRoutes.get('/', requireAdminOrFinance, async (c) => {
       .leftJoin(muthowifInvoices, eq(muthowifReceipts.muthowifInvoiceId, muthowifInvoices.id))
       .leftJoin(muthowifBookings, eq(muthowifReceipts.muthowifBookingId, muthowifBookings.id));
 
+    // 6. Manual Invoice Receipts
+    const allManualReceipts = await db
+      .select({
+        id: manualInvoiceReceipts.id,
+        number: manualInvoiceReceipts.number,
+        invoiceId: manualInvoiceReceipts.manualInvoiceId,
+        totalAmount: manualInvoiceReceipts.totalAmount,
+        paidAmount: manualInvoiceReceipts.paidAmount,
+        balanceDue: manualInvoiceReceipts.balanceDue,
+        currency: manualInvoiceReceipts.currency,
+        issueDate: manualInvoiceReceipts.issueDate,
+        payerName: manualInvoiceReceipts.payerName,
+        payerEmail: manualInvoiceReceipts.payerEmail,
+        hotelName: sql`COALESCE(${manualInvoices.title}, 'Invoice Manual')`.as('hotelName'),
+        pdfUrl: manualInvoiceReceipts.pdfUrl,
+        createdAt: manualInvoiceReceipts.createdAt,
+        bookingCode: sql`'MANUAL'`.as('bookingCode'),
+        invoiceNumber: manualInvoices.number,
+        clientName: manualInvoiceReceipts.payerName,
+      })
+      .from(manualInvoiceReceipts)
+      .leftJoin(manualInvoices, eq(manualInvoiceReceipts.manualInvoiceId, manualInvoices.id));
+
     // Combine all receipts and sort by createdAt descending
     const combinedReceipts = [
       ...allReceipts,
       ...allTransReceipts,
       ...allSOReceipts,
       ...allLAReceipts,
-      ...allMuthowifReceipts
+      ...allMuthowifReceipts,
+      ...allManualReceipts,
     ].sort((a, b) => {
       const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
       const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
@@ -405,6 +430,34 @@ receiptRoutes.get('/number/:number', requireAdminOrFinance, async (c) => {
       return c.json({ success: true, data: { ...data, hotelName: data.hotelName ? `Custom LA (${data.hotelName})` : 'Custom LA' } });
     }
 
+    // 5. Search in manualInvoiceReceipts
+    const manReceipt = await db
+      .select({
+        id: manualInvoiceReceipts.id,
+        number: manualInvoiceReceipts.number,
+        totalAmount: manualInvoiceReceipts.totalAmount,
+        paidAmount: manualInvoiceReceipts.paidAmount,
+        balanceDue: manualInvoiceReceipts.balanceDue,
+        currency: manualInvoiceReceipts.currency,
+        issueDate: manualInvoiceReceipts.issueDate,
+        payerName: manualInvoiceReceipts.payerName,
+        payerEmail: manualInvoiceReceipts.payerEmail,
+        hotelName: sql`COALESCE(${manualInvoices.title}, 'Invoice Manual')`.as('hotelName'),
+        pdfUrl: manualInvoiceReceipts.pdfUrl,
+        bookingCode: sql`'MANUAL'`.as('bookingCode'),
+        invoiceNumber: manualInvoices.number,
+        clientName: manualInvoiceReceipts.payerName,
+      })
+      .from(manualInvoiceReceipts)
+      .leftJoin(manualInvoices, eq(manualInvoiceReceipts.manualInvoiceId, manualInvoices.id))
+      .where(eq(manualInvoiceReceipts.number, receiptNumber))
+      .limit(1);
+
+    if (manReceipt.length > 0) {
+      const data = manReceipt[0]!;
+      return c.json({ success: true, data: { ...data, hotelName: data.hotelName || 'Invoice Manual' } });
+    }
+
     return c.json({ error: 'Receipt not found' }, 404);
   } catch (error) {
     console.error('Error fetching receipt by number:', error);
@@ -469,8 +522,8 @@ receiptRoutes.get('/:id/download', requireAdminOrFinance, async (c) => {
   }
 });
 
-// GET /api/receipts/number/:number/download - Download receipt PDF by number (Public for client downloads)
-receiptRoutes.get('/number/:number/download', async (c) => {
+// Serve receipt PDF by receipt number (Public for client downloads & viewing)
+const serveReceiptPdfByNumber = async (c: any) => {
   try {
     const receiptNumber = c.req.param('number');
 
@@ -535,6 +588,25 @@ receiptRoutes.get('/number/:number/download', async (c) => {
       const r = await db.select({ pdfUrl: muthowifReceipts.pdfUrl }).from(muthowifReceipts).where(eq(muthowifReceipts.number, receiptNumber)).limit(1);
       if (r.length > 0) pdfUrl = r[0]!.pdfUrl;
     }
+    // Search in manualInvoiceReceipts
+    if (!pdfUrl) {
+      const r = await db.select().from(manualInvoiceReceipts).where(eq(manualInvoiceReceipts.number, receiptNumber)).limit(1);
+      if (r.length > 0) {
+        pdfUrl = r[0]!.pdfUrl;
+        const fn = pdfUrl ? pdfUrl.split('/').slice(-2).join('/') : '';
+        const exists = fn ? await fileExistsInMinio(fn) : false;
+        if (!exists) {
+          const manRec = r[0]!;
+          const [manInv] = await db.select().from(manualInvoices).where(eq(manualInvoices.id, manRec.manualInvoiceId)).limit(1);
+          if (manInv) {
+            const { generateManualInvoiceReceiptPDF, uploadToMinio } = await import('../utils/pdf');
+            const pdfBuffer = await generateManualInvoiceReceiptPDF(manRec, manInv);
+            pdfUrl = await uploadToMinio(`receipts/${receiptNumber}.pdf`, pdfBuffer, 'application/pdf');
+            await db.update(manualInvoiceReceipts).set({ pdfUrl }).where(eq(manualInvoiceReceipts.id, manRec.id));
+          }
+        }
+      }
+    }
 
     if (!pdfUrl) {
       return c.json({ error: 'Receipt not found or PDF not available' }, 404);
@@ -550,7 +622,7 @@ receiptRoutes.get('/number/:number/download', async (c) => {
     }
     const pdfBuffer = Buffer.concat(chunks);
 
-    const isView = c.req.query('view') === 'true';
+    const isView = c.req.query('view') === 'true' || (!c.req.path.endsWith('/download') && c.req.query('download') !== 'true');
     c.header('Content-Type', 'application/pdf');
     c.header('Content-Disposition', `${isView ? 'inline' : 'attachment'}; filename="${receiptNumber}.pdf"`);
     c.header('Content-Length', pdfBuffer.length.toString());
@@ -560,6 +632,231 @@ receiptRoutes.get('/number/:number/download', async (c) => {
     console.error('Error downloading receipt by number:', error);
     return c.json({ error: 'Failed to download receipt' }, 500);
   }
+};
+
+// POST /api/receipts/:id/send-email - Manually send receipt email to client via Resend
+receiptRoutes.post('/:id/send-email', requireAdminOrFinance, async (c) => {
+  try {
+    const idParam = c.req.param('id');
+    const receiptId = parseInt(idParam, 10);
+    const body = await c.req.json().catch(() => ({}));
+    const receiptNumberHint = typeof body?.receiptNumber === 'string' ? body.receiptNumber.trim() : '';
+
+    let resolved: {
+      receiptId?: number;
+      source?: 'standard' | 'service_order' | 'manual';
+      bookingId?: number;
+      clientId?: number;
+      receiptNumber: string;
+      invoiceNumber?: string;
+      bookingCode?: string;
+      serviceSummary?: string;
+      recipientName: string;
+      recipientEmail: string;
+      totalAmount: string;
+      paidAmount: string;
+      balanceDue: string;
+      currency: string;
+      issueDate?: Date | string;
+      paymentMethod?: string;
+    } | null = null;
+
+    if (!isNaN(receiptId)) {
+      const rows = await db
+        .select({
+          id: receipts.id,
+          number: receipts.number,
+          bookingId: receipts.bookingId,
+          totalAmount: receipts.totalAmount,
+          paidAmount: receipts.paidAmount,
+          balanceDue: receipts.balanceDue,
+          currency: receipts.currency,
+          issueDate: receipts.issueDate,
+          payerName: receipts.payerName,
+          payerEmail: receipts.payerEmail,
+          hotelName: receipts.hotelName,
+          meta: receipts.meta,
+          bookingCode: bookings.code,
+          invoiceNumber: invoices.number,
+          clientId: clients.id,
+          clientEmail: clients.email,
+        })
+        .from(receipts)
+        .leftJoin(bookings, eq(receipts.bookingId, bookings.id))
+        .leftJoin(invoices, eq(receipts.invoiceId, invoices.id))
+        .leftJoin(clients, eq(bookings.clientId, clients.id))
+        .where(eq(receipts.id, receiptId))
+        .limit(1);
+
+      if (rows.length > 0 && (!receiptNumberHint || rows[0]!.number === receiptNumberHint)) {
+        const r = rows[0]!;
+        const meta = (r.meta as any) || {};
+        resolved = {
+          receiptId: r.id,
+          source: 'standard',
+          bookingId: r.bookingId || undefined,
+          clientId: r.clientId || undefined,
+          receiptNumber: r.number,
+          invoiceNumber: r.invoiceNumber || undefined,
+          bookingCode: r.bookingCode || undefined,
+          serviceSummary: r.hotelName || undefined,
+          recipientName: r.payerName || 'Pelanggan',
+          recipientEmail: r.payerEmail || r.clientEmail || '',
+          totalAmount: r.totalAmount,
+          paidAmount: r.paidAmount,
+          balanceDue: r.balanceDue,
+          currency: r.currency || 'SAR',
+          issueDate: r.issueDate,
+          paymentMethod: meta?.payment?.method || undefined,
+        };
+      }
+    }
+
+    if (!resolved && receiptNumberHint) {
+      const soRows = await db
+        .select({
+          id: serviceOrderReceipts.id,
+          number: serviceOrderReceipts.number,
+          totalAmount: serviceOrderReceipts.totalAmount,
+          paidAmount: serviceOrderReceipts.paidAmount,
+          balanceDue: serviceOrderReceipts.balanceDue,
+          currency: serviceOrderReceipts.currency,
+          issueDate: serviceOrderReceipts.issueDate,
+          payerName: serviceOrderReceipts.payerName,
+          payerEmail: serviceOrderReceipts.payerEmail,
+          orderNumber: serviceOrders.number,
+          productType: serviceOrders.productType,
+          clientId: serviceOrders.clientId,
+          invoiceNumber: serviceOrderInvoices.number,
+        })
+        .from(serviceOrderReceipts)
+        .leftJoin(serviceOrders, eq(serviceOrderReceipts.serviceOrderId, serviceOrders.id))
+        .leftJoin(serviceOrderInvoices, eq(serviceOrderReceipts.serviceOrderInvoiceId, serviceOrderInvoices.id))
+        .where(eq(serviceOrderReceipts.number, receiptNumberHint))
+        .limit(1);
+
+      if (soRows.length > 0) {
+        const r = soRows[0]!;
+        resolved = {
+          receiptId: r.id,
+          source: 'service_order',
+          clientId: r.clientId || undefined,
+          receiptNumber: r.number,
+          invoiceNumber: r.invoiceNumber || undefined,
+          bookingCode: r.orderNumber || undefined,
+          serviceSummary: r.productType === 'visa_siskopatuh' ? 'Visa Umrah & SISKOPATUH' : r.productType === 'siskopatuh' ? 'SISKOPATUH' : 'Visa Umrah',
+          recipientName: r.payerName || 'Pelanggan',
+          recipientEmail: r.payerEmail || '',
+          totalAmount: r.totalAmount,
+          paidAmount: r.paidAmount,
+          balanceDue: r.balanceDue,
+          currency: r.currency || 'USD',
+          issueDate: r.issueDate,
+        };
+      }
+    }
+
+    if (!resolved && receiptNumberHint) {
+      const manRows = await db
+        .select({
+          id: manualInvoiceReceipts.id,
+          number: manualInvoiceReceipts.number,
+          totalAmount: manualInvoiceReceipts.totalAmount,
+          paidAmount: manualInvoiceReceipts.paidAmount,
+          balanceDue: manualInvoiceReceipts.balanceDue,
+          currency: manualInvoiceReceipts.currency,
+          issueDate: manualInvoiceReceipts.issueDate,
+          payerName: manualInvoiceReceipts.payerName,
+          payerEmail: manualInvoiceReceipts.payerEmail,
+          clientId: manualInvoices.clientId,
+          invoiceNumber: manualInvoices.number,
+          title: manualInvoices.title,
+        })
+        .from(manualInvoiceReceipts)
+        .leftJoin(manualInvoices, eq(manualInvoiceReceipts.manualInvoiceId, manualInvoices.id))
+        .where(eq(manualInvoiceReceipts.number, receiptNumberHint))
+        .limit(1);
+
+      if (manRows.length > 0) {
+        const r = manRows[0]!;
+        resolved = {
+          receiptId: r.id,
+          source: 'manual',
+          clientId: r.clientId || undefined,
+          receiptNumber: r.number,
+          invoiceNumber: r.invoiceNumber || undefined,
+          serviceSummary: r.title || 'Layanan Musafirin',
+          recipientName: r.payerName || 'Pelanggan',
+          recipientEmail: r.payerEmail || '',
+          totalAmount: r.totalAmount,
+          paidAmount: r.paidAmount,
+          balanceDue: r.balanceDue,
+          currency: r.currency || 'SAR',
+          issueDate: r.issueDate,
+        };
+      }
+    }
+
+    if (!resolved) {
+      return c.json({ error: 'Kwitansi tidak ditemukan' }, 404);
+    }
+
+    const overrideEmail = typeof body?.email === 'string' && body.email.trim() ? body.email.trim() : resolved.recipientEmail;
+    if (!overrideEmail || !overrideEmail.includes('@')) {
+      return c.json({ error: 'Alamat email klien belum diisi atau tidak valid' }, 400);
+    }
+
+    // Optionally persist updated email to receipt & client record
+    if (body?.updateClientEmail && overrideEmail !== resolved.recipientEmail) {
+      try {
+        if (resolved.receiptId && resolved.source === 'standard') {
+          await db.update(receipts).set({ payerEmail: overrideEmail }).where(eq(receipts.id, resolved.receiptId));
+        } else if (resolved.receiptId && resolved.source === 'service_order') {
+          await db.update(serviceOrderReceipts).set({ payerEmail: overrideEmail }).where(eq(serviceOrderReceipts.id, resolved.receiptId));
+        } else if (resolved.receiptId && resolved.source === 'manual') {
+          await db.update(manualInvoiceReceipts).set({ payerEmail: overrideEmail }).where(eq(manualInvoiceReceipts.id, resolved.receiptId));
+        }
+        if (resolved.clientId) {
+          await db.update(clients).set({ email: overrideEmail, updatedAt: new Date() }).where(eq(clients.id, resolved.clientId));
+        }
+      } catch (updateErr) {
+        console.warn('[Receipt SendEmail] Could not persist client email update:', updateErr);
+      }
+    }
+
+    const emailResult = await notificationService.sendReceipt({
+      bookingId: resolved.bookingId,
+      receiptNumber: resolved.receiptNumber,
+      invoiceNumber: resolved.invoiceNumber,
+      bookingCode: resolved.bookingCode,
+      serviceSummary: resolved.serviceSummary,
+      recipientName: resolved.recipientName,
+      recipientEmail: overrideEmail,
+      totalAmount: resolved.totalAmount,
+      paidAmount: resolved.paidAmount,
+      balanceDue: resolved.balanceDue,
+      currency: resolved.currency,
+      issueDate: resolved.issueDate,
+      paymentMethod: resolved.paymentMethod,
+    });
+
+    if (emailResult.status !== 'sent') {
+      return c.json({ error: emailResult.errorMessage || 'Gagal mengirim email kwitansi' }, 500);
+    }
+
+    return c.json({
+      success: true,
+      message: `Email kwitansi berhasil dikirim ke ${overrideEmail}`,
+      data: emailResult,
+    });
+  } catch (error: any) {
+    console.error('Error sending receipt email:', error);
+    return c.json({ error: error?.message || 'Gagal mengirim email kwitansi' }, 500);
+  }
 });
+
+receiptRoutes.get('/by-number/:number', serveReceiptPdfByNumber);
+receiptRoutes.get('/by-number/:number/download', serveReceiptPdfByNumber);
+receiptRoutes.get('/number/:number/download', serveReceiptPdfByNumber);
 
 export default receiptRoutes;

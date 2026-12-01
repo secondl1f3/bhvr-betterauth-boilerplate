@@ -4,6 +4,7 @@ import { authService, UserRole } from '@/lib/auth'
 import {
   LayoutDashboard,
   Calendar,
+  CalendarCheck,
   FileText,
   Ticket,
   Menu,
@@ -20,7 +21,9 @@ import {
   ShoppingBag,
   ClipboardList,
   Map,
-  DollarSign
+  DollarSign,
+  ArrowLeftRight,
+  SlidersHorizontal
 } from 'lucide-react'
 import { useState, useEffect } from 'react'
 import { Button } from '@/components/ui/button'
@@ -57,6 +60,12 @@ const navigationSections = [
         href: '/bookings',
         icon: Calendar,
         roles: ['admin', 'owner']
+      },
+      {
+        name: 'Upcoming Arrivals',
+        href: '/upcoming-arrivals',
+        icon: CalendarCheck,
+        roles: ['admin', 'owner', 'finance']
       },
       {
         name: 'Clients',
@@ -129,6 +138,18 @@ const navigationSections = [
         href: '/vouchers',
         icon: Ticket,
         roles: ['admin', 'owner']
+      },
+      {
+        name: 'Kurs BCA',
+        href: '/exchange-rates',
+        icon: ArrowLeftRight,
+        roles: ['admin', 'owner', 'finance']
+      },
+      {
+        name: 'Setting Syarat & Ketentuan',
+        href: '/invoice-terms-settings',
+        icon: SlidersHorizontal,
+        roles: ['admin', 'owner', 'finance']
       }
     ]
   },

@@ -1,10 +1,15 @@
+import { useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
+import { toast } from "sonner";
 import { PageLayout } from "@/components/layout/PageLayout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatCurrency, formatDate } from "@/lib/utils";
-import { useReceipt } from "@/lib/queries/receipts";
-import { Download, FileText, Loader2, MessageCircle, Building2, User, Banknote } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { apiClient } from "@/lib/api";
+import { useReceipt, receiptKeys } from "@/lib/queries/receipts";
+import { SendEmailModal } from "@/components/modals/SendEmailModal";
+import { Download, FileText, Loader2, Mail, MessageCircle, Building2, User, Banknote } from "lucide-react";
 
 export const Route = createFileRoute("/receipt-detail")({
   validateSearch: (search: Record<string, unknown>) => {
@@ -40,7 +45,30 @@ export const Route = createFileRoute("/receipt-detail")({
 function ReceiptDetailPage() {
   const { id, number } = Route.useSearch();
   const queryParam = number || id;
+  const queryClient = useQueryClient();
   const { data: receipt, isLoading, error } = useReceipt(queryParam);
+  const [isSendingEmail, setIsSendingEmail] = useState(false);
+  const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
+
+  const handleConfirmSendReceiptEmail = async ({ email, updateClientEmail }: { email: string; updateClientEmail: boolean }) => {
+    if (!receipt) return;
+    setIsSendingEmail(true);
+    try {
+      const res = await apiClient.post<{ success: boolean; message?: string }>(
+        `/api/receipts/${receipt.id}/send-email`,
+        { receiptNumber: receipt.number, email, updateClientEmail }
+      );
+      toast.success(res.message || `Email kwitansi berhasil dikirim ke ${email}`);
+      setIsEmailModalOpen(false);
+      if (updateClientEmail) {
+        queryClient.invalidateQueries({ queryKey: receiptKeys.detail(queryParam) });
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal mengirim email kwitansi");
+    } finally {
+      setIsSendingEmail(false);
+    }
+  };
 
   const handleDownload = () => {
     if (!receipt) return;
@@ -107,6 +135,16 @@ function ReceiptDetailPage() {
           >
             <Download className="h-4 w-4 mr-2" />
             Download PDF
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setIsEmailModalOpen(true)}
+            disabled={isSendingEmail}
+            className="h-9 px-4 border-zinc-300 text-zinc-900 hover:bg-zinc-100 flex items-center rounded-md font-semibold text-xs bg-white shadow-none cursor-pointer"
+          >
+            <Mail className="h-4 w-4 mr-2 text-zinc-700" />
+            Kirim Email
           </Button>
           <Button 
             variant="outline" 
@@ -240,6 +278,17 @@ function ReceiptDetailPage() {
           </div>
         </div>
       </div>
+
+      <SendEmailModal
+        isOpen={isEmailModalOpen}
+        onClose={() => setIsEmailModalOpen(false)}
+        title="Kirim Email Kwitansi"
+        documentLabel={receipt.number}
+        recipientName={receipt.payerName || receipt.clientName}
+        defaultEmail={receipt.payerEmail || receipt.clientEmail || ""}
+        isSending={isSendingEmail}
+        onConfirm={handleConfirmSendReceiptEmail}
+      />
     </PageLayout>
   );
 }

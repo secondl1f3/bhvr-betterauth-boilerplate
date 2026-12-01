@@ -10,6 +10,7 @@ import { PageLayout } from "@/components/layout/PageLayout";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import { authService } from "@/lib/auth";
 import { useTransportationBookings } from "@/lib/queries/transportationBookings";
+import { apiClient } from "@/lib/api";
 
 export const Route = createFileRoute("/transportation-bookings")({
   beforeLoad: async () => {
@@ -125,13 +126,27 @@ function TransportationBookingsPage() {
               <Card key={booking.id} className="p-6 border border-[#e5e7eb] rounded-xl shadow-none bg-white hover:border-[#111111] transition-all duration-200">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                   <div className="flex-1">
-                    <div className="flex items-center space-x-4 mb-3">
+                    <div className="flex items-center space-x-2.5 mb-3 flex-wrap gap-y-1">
                       <h3 className="text-base font-bold text-zinc-950 tracking-tight">
                         {booking.number}
                       </h3>
                       <Badge variant="outline" className={`text-[10px] font-semibold py-0.5 px-2 rounded-md shadow-none capitalize ${getStatusColor(booking.status)}`}>
                         {booking.status}
                       </Badge>
+                      {booking.paymentStatus && (
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] font-semibold py-0.5 px-2 rounded-md shadow-none ${
+                            booking.paymentStatus === 'paid'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : booking.paymentStatus === 'partial'
+                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                : 'bg-zinc-50 text-zinc-600 border-zinc-200'
+                          }`}
+                        >
+                          {booking.paymentStatus === 'paid' ? 'Lunas' : booking.paymentStatus === 'partial' ? 'Sebagian' : 'Belum Bayar'}
+                        </Badge>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider">
@@ -172,8 +187,15 @@ function TransportationBookingsPage() {
                       <div className="text-xs text-zinc-400 font-medium">
                         Created: {formatDate(booking.createdAt)}
                       </div>
-                      <div className="text-base font-bold text-zinc-950">
-                        {formatCurrency(booking.totalAmount.toString(), booking.currency)}
+                      <div className="text-right">
+                        <div className="text-base font-bold text-zinc-950">
+                          {formatCurrency(booking.totalAmount.toString(), booking.currency)}
+                        </div>
+                        {booking.paymentStatus === 'partial' && booking.paidAmount !== undefined && (
+                          <div className="text-[11px] font-mono text-emerald-600 font-semibold">
+                            Dibayar: {formatCurrency(booking.paidAmount, booking.currency)}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -201,37 +223,20 @@ function TransportationBookingsPage() {
                       variant="outline"
                       size="sm"
                       onClick={async () => {
+                        const toastId = toast.loading('Memproses invoice...');
                         try {
-                          const response = await fetch(`/api/transportation/${booking.id}/invoice`, {
-                            method: 'POST',
-                            headers: {
-                              'Content-Type': 'application/json',
-                            },
-                          });
-
-                          if (response.ok) {
-                            const blob = await response.blob();
-                            const url = window.URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.style.display = 'none';
-                            a.href = url;
-                            a.download = `transportation-invoice-${booking.number}.pdf`;
-                            document.body.appendChild(a);
-                            a.click();
-                            window.URL.revokeObjectURL(url);
-                            toast.success('Invoice generated and downloaded successfully!');
+                          const res = await apiClient.post<any>(`/api/transportation/${booking.id}/invoice`, {});
+                          const invoiceNumber = res?.number || res?.data?.number;
+                          if (invoiceNumber) {
+                            toast.success('Invoice berhasil digenerate!', { id: toastId });
+                            window.open(`/api/transportation/invoice/${encodeURIComponent(invoiceNumber.trim())}`, '_blank');
                           } else {
-                            let errorMsg = 'Failed to generate invoice';
-                            try {
-                              const errData = await response.json();
-                              errorMsg = errData.error || errData.message || errorMsg;
-                            } catch (_) { }
-                            toast.error(errorMsg);
+                            toast.error('Gagal mendapatkan nomor invoice', { id: toastId });
                           }
                         } catch (error) {
                           console.error('Error generating invoice:', error);
-                          const msg = error instanceof Error ? error.message : 'An unexpected error occurred';
-                          toast.error(msg);
+                          const msg = error instanceof Error ? error.message : 'Gagal membuat/mengunduh invoice';
+                          toast.error(msg, { id: toastId });
                         }
                       }}
                       className="h-8 w-8 p-0 border-[#e5e7eb] text-zinc-700 hover:bg-zinc-50 hover:text-black rounded-md flex items-center justify-center transition-colors"
@@ -243,37 +248,20 @@ function TransportationBookingsPage() {
                       variant="outline"
                       size="sm"
                       onClick={async () => {
+                        const toastId = toast.loading('Memproses kwitansi...');
                         try {
-                          const response = await fetch(`/api/transportation/${booking.id}/receipt`, {
-                            method: 'POST',
-                            headers: {
-                              'Content-Type': 'application/json',
-                            },
-                          });
-
-                          if (response.ok) {
-                            const blob = await response.blob();
-                            const url = window.URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.style.display = 'none';
-                            a.href = url;
-                            a.download = `transportation-receipt-${booking.number}.pdf`;
-                            document.body.appendChild(a);
-                            a.click();
-                            window.URL.revokeObjectURL(url);
-                            toast.success('Receipt generated and downloaded successfully!');
+                          const res = await apiClient.post<any>(`/api/transportation/${booking.id}/receipt`, {});
+                          const receiptNumber = res?.number || res?.data?.number;
+                          if (receiptNumber) {
+                            toast.success('Kwitansi berhasil digenerate!', { id: toastId });
+                            window.open(`/api/transportation/receipt/${encodeURIComponent(receiptNumber.trim())}`, '_blank');
                           } else {
-                            let errorMsg = 'Failed to generate receipt';
-                            try {
-                              const errData = await response.json();
-                              errorMsg = errData.error || errData.message || errorMsg;
-                            } catch (_) { }
-                            toast.error(errorMsg);
+                            toast.error('Gagal mendapatkan nomor kwitansi', { id: toastId });
                           }
                         } catch (error) {
                           console.error('Error generating receipt:', error);
-                          const msg = error instanceof Error ? error.message : 'An unexpected error occurred';
-                          toast.error(msg);
+                          const msg = error instanceof Error ? error.message : 'Gagal membuat/mengunduh kwitansi';
+                          toast.error(msg, { id: toastId });
                         }
                       }}
                       className="h-8 w-8 p-0 border-[#e5e7eb] text-zinc-700 hover:bg-zinc-50 hover:text-black rounded-md flex items-center justify-center transition-colors"

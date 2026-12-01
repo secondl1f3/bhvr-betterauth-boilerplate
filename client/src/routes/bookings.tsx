@@ -56,6 +56,7 @@ function BookingsPage() {
     checkInDate: "",
     checkOutDate: "",
     roomType: "",
+    source: "",
     numberOfGuests: 1,
     totalAmount: 0,
     specialRequests: ""
@@ -67,9 +68,10 @@ function BookingsPage() {
   const [paymentStatusFilter, setPaymentStatusFilter] = useState("all")
   const [cityFilter, setCityFilter] = useState("all")
   const [dateFilter, setDateFilter] = useState("")
+  const [includePast, setIncludePast] = useState(false)
 
-  // Fetch bookings using TanStack Query
-  const { data: bookings = [], isLoading, error } = useBookings()
+  // Fetch bookings using TanStack Query (hiding past bookings by default)
+  const { data: bookings = [], isLoading, error } = useBookings(undefined, undefined, includePast)
   const createBookingMutation = useCreateBooking()
 
   // Available unique cities
@@ -87,7 +89,8 @@ function BookingsPage() {
     bookingStatusFilter !== "all" ||
     paymentStatusFilter !== "all" ||
     cityFilter !== "all" ||
-    dateFilter
+    dateFilter ||
+    includePast
   )
 
   const clearFilters = () => {
@@ -96,6 +99,7 @@ function BookingsPage() {
     setPaymentStatusFilter("all")
     setCityFilter("all")
     setDateFilter("")
+    setIncludePast(false)
   }
 
   // Filtered bookings
@@ -119,9 +123,10 @@ function BookingsPage() {
         const hotelMatch = booking.hotelName ? booking.hotelName.toLowerCase().includes(q) : false
         const cityMatch = booking.city ? booking.city.toLowerCase().includes(q) : false
         const confirmMatch = booking.hotelConfirmationNo ? booking.hotelConfirmationNo.toLowerCase().includes(q) : false
+        const sourceMatch = booking.source ? booking.source.toLowerCase().includes(q) : false
         const roomTypeMatch = booking.items?.some(item => item.roomType?.toLowerCase().includes(q)) || false
 
-        if (!idMatch && !codeMatch && !guestMatch && !guestEmailMatch && !guestPhoneMatch && !clientMatch && !emailMatch && !phoneMatch && !hotelMatch && !cityMatch && !confirmMatch && !roomTypeMatch) {
+        if (!idMatch && !codeMatch && !guestMatch && !guestEmailMatch && !guestPhoneMatch && !clientMatch && !emailMatch && !phoneMatch && !hotelMatch && !cityMatch && !confirmMatch && !sourceMatch && !roomTypeMatch) {
           return false
         }
       }
@@ -216,7 +221,14 @@ function BookingsPage() {
             <Building className="h-3 w-3 text-gray-400 shrink-0" />
             {booking.hotelName}
           </div>
-          <div className="text-[10px] text-gray-400 mt-0.5">{booking.city}</div>
+          <div className="flex items-center gap-1.5 mt-0.5">
+            <span className="text-[10px] text-gray-400">{booking.city}</span>
+            {booking.source && (
+              <span className="inline-flex items-center px-1.5 py-0.2 text-[9px] font-medium bg-zinc-100 text-zinc-600 rounded border border-zinc-200" title={`Sumber: ${booking.source}`}>
+                via {booking.source}
+              </span>
+            )}
+          </div>
         </div>
       )
     },
@@ -378,6 +390,7 @@ function BookingsPage() {
         numberOfGuests: formData.numberOfGuests,
         totalAmount: formData.totalAmount,
         specialRequests: formData.specialRequests || undefined,
+        source: formData.source || undefined,
         // Legacy fields for backward compatibility
         roomType: formData.roomType
       }
@@ -394,6 +407,7 @@ function BookingsPage() {
         checkInDate: "",
         checkOutDate: "",
         roomType: "",
+        source: "",
         numberOfGuests: 1,
         totalAmount: 0,
         specialRequests: ""
@@ -561,6 +575,20 @@ function BookingsPage() {
                   className="h-10 px-3 border border-[#e5e7eb] rounded-lg bg-white text-xs font-medium text-zinc-700 focus-visible:ring-0 focus-visible:border-[#111111] shadow-none"
                 />
               </div>
+
+              {/* Toggle Past Bookings Checkbox */}
+              <label 
+                className="flex items-center gap-2 h-10 px-3 border border-[#e5e7eb] rounded-lg bg-white text-xs font-medium text-zinc-700 cursor-pointer hover:bg-zinc-50 transition-colors select-none"
+                title="Tampilkan juga pemesanan dengan tanggal check-in yang sudah lewat"
+              >
+                <input
+                  type="checkbox"
+                  checked={includePast}
+                  onChange={(e) => setIncludePast(e.target.checked)}
+                  className="h-4 w-4 rounded border-zinc-300 text-[#111111] focus:ring-0 cursor-pointer accent-[#111111]"
+                />
+                <span className="whitespace-nowrap">Tampilkan booking yang sudah lewat</span>
+              </label>
 
               {/* Reset Filter Button */}
               {hasActiveFilters && (

@@ -117,7 +117,7 @@ export async function generateInvoicePDF(
   } catch (err) {
     console.warn("Browser crashed, restarting for invoice PDF...");
     if (browserInstance) {
-      try { await browserInstance.close(); } catch (e) {}
+      try { await browserInstance.close(); } catch (e) { }
       browserInstance = null;
     }
     const browser = await launchBrowser();
@@ -126,7 +126,7 @@ export async function generateInvoicePDF(
 
   try {
     // Prepare data for template
-    const templateData = TemplateHelpers.prepareInvoiceData(invoice, booking, client, bookingItems, customDueDate, customInvoiceDate, extraServiceItems);
+    const templateData = await TemplateHelpers.prepareInvoiceData(invoice, booking, client, bookingItems, customDueDate, customInvoiceDate, extraServiceItems);
 
     // Render HTML using template engine
     const html = templateEngine.renderInvoice(templateData);
@@ -164,7 +164,7 @@ export async function generateVoucherPDF(
   } catch (err) {
     console.warn("Browser crashed, restarting for voucher PDF...");
     if (browserInstance) {
-      try { await browserInstance.close(); } catch (e) {}
+      try { await browserInstance.close(); } catch (e) { }
       browserInstance = null;
     }
     const browser = await launchBrowser();
@@ -172,114 +172,114 @@ export async function generateVoucherPDF(
   }
 
   try {
-  // Import required modules for Handlebars template
-  const { readFileSync } = await import('fs');
-  const { join } = await import('path');
-  const { fileURLToPath } = await import('url');
-  const { dirname } = await import('path');
-  const Handlebars = await import('handlebars');
+    // Import required modules for Handlebars template
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    const { fileURLToPath } = await import('url');
+    const { dirname } = await import('path');
+    const Handlebars = await import('handlebars');
 
-  const __filename = fileURLToPath(import.meta.url);
-  const __dirname = dirname(__filename);
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = dirname(__filename);
 
-  // Helper function to format date
-  function formatDate(date: Date | string): string {
-    const d = typeof date === 'string' ? new Date(date) : date;
-    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }); // DD MONTH YYYY
-  }
-
-  // Helper function to calculate nights
-  function calculateNights(checkIn: Date, checkOut: Date): number {
-    const diffTime = Math.abs(checkOut.getTime() - checkIn.getTime());
-    return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  }
-
-  // Prepare voucher data for Handlebars template
-  const voucherData = {
-    // Brand info
-    brandName: "Musafirin",
-    brandTagline: "Atur Sendiri Perjalanan Ibadahmu",
-    brandWebsite: "https://hotel.musafirin.co",
-    logoBase64: TemplateHelpers.getLogoBase64(),
-    voucherNo: voucher.number,
-    issueDate: formatDate(new Date()),
-    paymentType: "Prepaid",
-    isPayAtHotel: false,
-    hotelConfirmationNo: booking.hotelConfirmationNo || '',
-    supplierRef: booking.code,
-
-    // Hotel info
-    hotelName: booking.hotelName,
-    hotelAddress: `${booking.hotelName}, ${booking.city}, Saudi Arabia`,
-    hotelPhone: "+966-14-xxxxxxx",
-    hotelEmail: "reservations@hotel.example",
-    hotelMapUrl: `https://maps.google.com/?q=${encodeURIComponent(booking.hotelName)}`,
-
-    // Guest info
-    leadGuest: {
-      name: voucher.guestName || client.name,
-      email: client.email,
-      phone: client.phone || '+966-5XXXXXXX'
-    },
-    guests: [], // Additional guests if any
-
-    // Calculate totals from booking items
-    totalRooms: bookingItems.reduce((sum, item) => sum + item.roomCount, 0),
-
-    // Stay details
-    checkIn: formatDate(booking.checkIn ?? new Date()),
-    checkOut: formatDate(booking.checkOut ?? new Date()),
-    policyCheckInTime: "16:00",
-    policyCheckOutTime: "12:00",
-    nights: calculateNights(booking.checkIn, booking.checkOut),
-    rooms: bookingItems.reduce((sum, item) => sum + item.roomCount, 0),
-    // Note: Pax data (adults/children) tidak tersedia di booking items saat ini
-    adults: 0, // Data tidak tersedia
-    children: 0, // Data tidak tersedia
-
-    // Room details dari booking items yang sebenarnya
-    roomsDetail: bookingItems.map(item => ({
-      roomType: item.roomType,
-      mealPlan: TemplateHelpers.formatMealPlan(booking.mealPlan),
-      quantity: item.roomCount,
-      remarks: '-'
-    })),
-
-    // Inclusions and policies
-    inclusions: [
-      "Wi-Fi gratis",
-      "Akses ke fasilitas hotel"
-    ],
-    specialRequest: "",
-    cancellationPolicy: "Mengikuti kebijakan hotel; no-show dikenakan 1 malam.",
-    paymentNote: "Prepaid — hotel tidak akan menagih tamu saat check-in.",
-
-    // Support
-    supportEmail: "support@musafirin.co",
-    supportPhone: "+966-539101812"
-  };
-
-  // Load and compile template
-  const templatePath = join(__dirname, '../templates/voucher.html');
-  const templateContent = readFileSync(templatePath, 'utf-8');
-  const template = Handlebars.compile(templateContent);
-
-  // Generate HTML
-  const html = template(voucherData);
-
-  await page.setContent(html);
-  const pdf = await page.pdf({
-    format: 'A4',
-    printBackground: true,
-    margin: {
-      top: '20px',
-      right: '20px',
-      bottom: '20px',
-      left: '20px'
+    // Helper function to format date
+    function formatDate(date: Date | string): string {
+      const d = typeof date === 'string' ? new Date(date) : date;
+      return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }); // DD MONTH YYYY
     }
-  });
 
-  return Buffer.from(pdf);
+    // Helper function to calculate nights
+    function calculateNights(checkIn: Date, checkOut: Date): number {
+      const diffTime = Math.abs(checkOut.getTime() - checkIn.getTime());
+      return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    }
+
+    // Prepare voucher data for Handlebars template
+    const voucherData = {
+      // Brand info
+      brandName: "Musafirin",
+      brandTagline: "We are musafirin of Baitullah",
+      brandWebsite: "https://hotel.musafirin.co",
+      logoBase64: TemplateHelpers.getLogoBase64(),
+      voucherNo: voucher.number,
+      issueDate: formatDate(new Date()),
+      paymentType: "Prepaid",
+      isPayAtHotel: false,
+      hotelConfirmationNo: booking.hotelConfirmationNo || '',
+      supplierRef: booking.code,
+
+      // Hotel info
+      hotelName: booking.hotelName,
+      hotelAddress: `${booking.hotelName}, ${booking.city}, Saudi Arabia`,
+      hotelPhone: "+966-14-xxxxxxx",
+      hotelEmail: "reservations@hotel.example",
+      hotelMapUrl: `https://maps.google.com/?q=${encodeURIComponent(booking.hotelName)}`,
+
+      // Guest info
+      leadGuest: {
+        name: voucher.guestName || client.name,
+        email: client.email,
+        phone: client.phone || '+966-5XXXXXXX'
+      },
+      guests: [], // Additional guests if any
+
+      // Calculate totals from booking items
+      totalRooms: bookingItems.reduce((sum, item) => sum + item.roomCount, 0),
+
+      // Stay details
+      checkIn: formatDate(booking.checkIn ?? new Date()),
+      checkOut: formatDate(booking.checkOut ?? new Date()),
+      policyCheckInTime: "16:00",
+      policyCheckOutTime: "12:00",
+      nights: calculateNights(booking.checkIn, booking.checkOut),
+      rooms: bookingItems.reduce((sum, item) => sum + item.roomCount, 0),
+      // Note: Pax data (adults/children) tidak tersedia di booking items saat ini
+      adults: 0, // Data tidak tersedia
+      children: 0, // Data tidak tersedia
+
+      // Room details dari booking items yang sebenarnya
+      roomsDetail: bookingItems.map(item => ({
+        roomType: item.roomType,
+        mealPlan: TemplateHelpers.formatMealPlan(booking.mealPlan),
+        quantity: item.roomCount,
+        remarks: '-'
+      })),
+
+      // Inclusions and policies
+      inclusions: [
+        "Wi-Fi gratis",
+        "Akses ke fasilitas hotel"
+      ],
+      specialRequest: "",
+      cancellationPolicy: "Mengikuti kebijakan hotel; no-show dikenakan 1 malam.",
+      paymentNote: "Prepaid — hotel tidak akan menagih tamu saat check-in.",
+
+      // Support
+      supportEmail: "support@musafirin.co",
+      supportPhone: "+966-539101812"
+    };
+
+    // Load and compile template
+    const templatePath = join(__dirname, '../templates/voucher.html');
+    const templateContent = readFileSync(templatePath, 'utf-8');
+    const template = Handlebars.compile(templateContent);
+
+    // Generate HTML
+    const html = template(voucherData);
+
+    await page.setContent(html);
+    const pdf = await page.pdf({
+      format: 'A4',
+      printBackground: true,
+      margin: {
+        top: '20px',
+        right: '20px',
+        bottom: '20px',
+        left: '20px'
+      }
+    });
+
+    return Buffer.from(pdf);
   } finally {
     await page.close();
   }
@@ -364,7 +364,7 @@ export async function generateServiceOrderReceiptPDF(
 
     const receiptDateStr = formatDate(receiptReq.issueDate || receiptReq.createdAt || new Date());
 
-    const totalInvoiceNum = parseFloat(receiptReq.totalAmount || invoiceReq?.amount || serviceOrderReq.totalPriceSAR || '0');
+    const totalInvoiceNum = parseFloat(receiptReq.totalAmount || invoiceReq?.amount || serviceOrderReq.totalPriceUSD || serviceOrderReq.totalAmount || serviceOrderReq.totalPriceSAR || '0');
     const currentPaymentNum = parseFloat(receiptReq.paidAmount || '0');
     const balanceDueNum = parseFloat(receiptReq.balanceDue || '0');
 
@@ -386,7 +386,13 @@ export async function generateServiceOrderReceiptPDF(
       }
     }
 
-    const productName = serviceOrderReq.productType ? (serviceOrderReq.productType.includes('visa') ? 'Visa Umrah' : serviceOrderReq.productType) : 'Service Order';
+    const productName = serviceOrderReq.productType === 'visa_siskopatuh'
+      ? 'Visa Umrah & SISKOPATUH'
+      : serviceOrderReq.productType === 'siskopatuh'
+        ? 'SISKOPATUH'
+        : serviceOrderReq.productType?.includes('visa')
+          ? 'Visa Umrah'
+          : (serviceOrderReq.productType || 'Service Order');
     const paymentTitle = `Pembayaran ${productName}`;
     const paymentDesc = receiptReq.meta?.description || (serviceOrderReq.notes ? `Catatan: ${serviceOrderReq.notes}` : '');
     const refNumber = receiptReq.meta?.referenceNumber || receiptReq.meta?.payment?.referenceNumber || '-';
@@ -656,72 +662,213 @@ export async function generateServiceOrderInvoicePDF(
   customDueDate: Date | string,
   customInvoiceDate?: Date | string
 ): Promise<Buffer> {
-  const browser = await launchBrowser();
-
-  const page = await browser.newPage();
+  let page;
+  try {
+    const browser = await launchBrowser();
+    page = await browser.newPage();
+  } catch (err) {
+    console.warn('Browser crashed, restarting for service order invoice PDF...');
+    if (browserInstance) {
+      try { await browserInstance.close(); } catch (e) { }
+      browserInstance = null;
+    }
+    const browser = await launchBrowser();
+    page = await browser.newPage();
+  }
 
   try {
-    // Load template directly
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
     const templatePath = getTemplatePath('invoice-visa.html');
-    let template = readFileSync(templatePath, 'utf-8');
+    const templateSource = fs.readFileSync(templatePath, 'utf8');
+    const template = Handlebars.compile(templateSource);
 
-    // Load logo base64
-    const logoPath = join(process.cwd(), '..', 'logomusafirin.png');
-    let logoBase64 = '';
-    try {
-      const logoBuffer = readFileSync(logoPath);
-      logoBase64 = logoBuffer.toString('base64');
-    } catch (error) {
-      console.warn('Logo file not found, using empty logo');
-    }
-
-    // Load Saudi Riyal SVG icon base64 using the correct implementation
+    // Get Logo base64 and Saudi Riyal SVG icon base64
+    const logoBase64 = TemplateHelpers.getLogoBase64();
     const saudiRiyalSVGBase64 = TemplateHelpers.getSaudiRiyalSVGBase64();
 
-    // Calculate amounts
-    const totalAmount = parseFloat(serviceOrder.totalAmount || invoice.amount || '0');
+    // Calculate amounts in original USD
+    const totalAmount = parseFloat(serviceOrder.totalPriceUSD || serviceOrder.totalAmount || invoice.amount || '0') || 0;
     const subtotal = totalAmount;
     const discount = 0;
     const grandTotal = subtotal - discount;
-    const paidAmount = parseFloat(invoice.paidAmount != null ? invoice.paidAmount.toString() : '0') || 0;
-    const balanceDue = Math.max(0, grandTotal - paidAmount);
 
-    // Create service order item
-    const totalPeople = serviceOrder.totalPeople || 1;
-    const serviceOrderItem = {
-      name: `Visa Umroh`,
-      pax: totalPeople,
-      unitPrice: totalAmount / totalPeople,
-      lineTotal: totalAmount
+    // Fetch payments associated with this invoice if available
+    let paidAmount = parseFloat(invoice.paidAmount != null ? invoice.paidAmount.toString() : '0') || 0;
+    let paymentsList: any[] = [];
+    if (invoice.id) {
+      try {
+        const { db } = await import('../db');
+        const { serviceOrderInvoicePayments } = await import('../db/schema');
+        const { eq, asc } = await import('drizzle-orm');
+        const pRows = await db
+          .select()
+          .from(serviceOrderInvoicePayments)
+          .where(eq(serviceOrderInvoicePayments.invoiceId, invoice.id))
+          .orderBy(asc(serviceOrderInvoicePayments.paidAt));
+        if (pRows && pRows.length > 0) {
+          paymentsList = pRows.map(p => ({
+            date: p.paidAt ? new Date(p.paidAt).toLocaleDateString('en-GB') : '-',
+            method: p.method === 'deposit' ? 'Saldo Deposit' : 'Transfer Bank',
+            transactionId: p.referenceNumber || '-',
+            amount: parseFloat(p.amount || '0').toFixed(2),
+          }));
+          const totalFromPayments = pRows.reduce((sum, p) => sum + (parseFloat(p.amount || '0') || 0), 0);
+          if (totalFromPayments > paidAmount) {
+            paidAmount = totalFromPayments;
+          }
+        }
+      } catch (err) {
+        console.warn('Could not query payments for service order invoice PDF:', err);
+      }
+    }
+
+    const balanceDue = Math.max(0, grandTotal - paidAmount);
+    const isPaidFull = balanceDue <= 0.001 && grandTotal > 0;
+    const isPartial = paidAmount > 0 && !isPaidFull;
+
+    // Fetch live USD to IDR rate (visa uses USD, not SAR)
+    let hasExchangeRate = false;
+    let grandTotalIdr = '';
+    let balanceDueIdr = '';
+    let exchangeRateValue = '';
+    let exchangeRateSource = 'BCA Bank Notes - Jual';
+    try {
+      const { getCurrentUsdToIdrRate, formatIdr } = await import('../services/ExchangeRateService');
+      const rateData = await getCurrentUsdToIdrRate();
+      const rate = rateData.rate;
+      grandTotalIdr = formatIdr(Math.round(grandTotal * rate));
+      balanceDueIdr = formatIdr(Math.round(balanceDue * rate));
+      exchangeRateValue = new Intl.NumberFormat('id-ID').format(rate);
+      hasExchangeRate = true;
+    } catch (err) {
+      console.warn('Could not fetch USD exchange rate for visa invoice IDR display:', err);
+    }
+
+    // Dynamic terms configuration from InvoiceTermsService
+    let termsTitle = 'Ketentuan Visa';
+    let termsHtml = '';
+    let termsList: string[] = [];
+    try {
+      const { InvoiceTermsService } = await import('../services/InvoiceTermsService');
+      const termsConfig = await InvoiceTermsService.getByType('visa');
+      termsTitle = termsConfig.title || 'Ketentuan Visa';
+      termsHtml = termsConfig.termsHtml;
+      termsList = termsConfig.terms;
+    } catch (err) {
+      console.warn('Could not fetch dynamic invoice terms for visa:', err);
+    }
+
+    // Product name and itemized invoice rows (bundle splits into separate Visa & SISKOPATUH rows)
+    const productType = serviceOrder.productType || 'visa_umrah';
+    let productName = 'Visa Umrah';
+    if (productType === 'visa_siskopatuh') {
+      productName = 'Visa Umrah & SISKOPATUH';
+    } else if (productType === 'siskopatuh') {
+      productName = 'SISKOPATUH';
+    } else if (productType.includes('visa')) {
+      productName = 'Visa Umrah';
+    } else {
+      productName = String(productType);
+    }
+
+    const totalPeople = parseInt(serviceOrder.totalPeople) || 1;
+    const unitPrice = serviceOrder.unitPriceUSD ? parseFloat(serviceOrder.unitPriceUSD) : (totalPeople > 0 ? (totalAmount / totalPeople) : totalAmount);
+    const bundleItems = Array.isArray(serviceOrder.meta?.bundleItems) ? serviceOrder.meta.bundleItems : [];
+
+    const items = bundleItems.length > 0
+      ? bundleItems.map((bItem: any, idx: number) => {
+          const pax = parseInt(String(bItem.pax ?? totalPeople)) || totalPeople;
+          const itemUnitPrice = parseFloat(String(bItem.unitPriceUSD ?? 0)) || 0;
+          const itemLineTotal = bItem.lineTotalUSD !== undefined
+            ? parseFloat(String(bItem.lineTotalUSD))
+            : +(itemUnitPrice * pax).toFixed(2);
+          const defaultDesc = bItem.productType === 'siskopatuh'
+            ? 'Pendaftaran SISKOPATUH'
+            : bItem.productType === 'brn'
+              ? 'Booking Reference Number (BRN)'
+              : 'Penerbitan Visa Umrah Elektronik';
+          return {
+            no: idx + 1,
+            name: bItem.name || (bItem.productType === 'siskopatuh' ? 'SISKOPATUH' : bItem.productType === 'brn' ? 'BRN' : 'Visa Umrah'),
+            description: bItem.description || defaultDesc,
+            notes: idx === 0 && serviceOrder.groupLeaderName ? `Penanggung Jawab Grup: ${serviceOrder.groupLeaderName}` : '',
+            pax,
+            unitPrice: itemUnitPrice.toFixed(2),
+            lineTotal: itemLineTotal.toFixed(2),
+          };
+        })
+      : [
+          {
+            no: 1,
+            name: productName,
+            description: serviceOrder.servicePackage
+              ? `Paket: ${serviceOrder.servicePackage}`
+              : productType === 'siskopatuh'
+                ? 'Pendaftaran SISKOPATUH'
+                : 'Penerbitan Visa Umrah Elektronik',
+            notes: serviceOrder.groupLeaderName ? `Penanggung Jawab Grup: ${serviceOrder.groupLeaderName}` : '',
+            pax: totalPeople,
+            unitPrice: unitPrice.toFixed(2),
+            lineTotal: totalAmount.toFixed(2)
+          }
+        ];
+
+    // Format dates (DD/MM/YYYY)
+    const formatDate = (date: any) => {
+      if (!date) return '-';
+      const d = typeof date === 'string' ? new Date(date) : date;
+      return d.toLocaleDateString('en-GB');
     };
 
-    // Prepare data for template matching the expected structure
     const templateData = {
-      // Invoice header data
+      // Header
       invoiceNo: invoice.number,
-      invoiceDate: new Date(customInvoiceDate || new Date()).toLocaleDateString('en-GB'),
-      dueDate: new Date(customDueDate).toLocaleDateString('en-GB'),
+      invoiceDate: formatDate(customInvoiceDate || invoice.issueDate || invoice.createdAt || new Date()),
+      dueDate: formatDate(customDueDate || invoice.dueDate || new Date()),
 
-      // Client data
-      client: {
-        name: client.name || 'N/A',
-        email: client.email || 'N/A',
-        phone: client.phone || 'N/A'
+      // Provider
+      company: {
+        name: 'PT Thalhah Insan Rabbani',
+        brand: 'Musafirin of Baitullah',
+        email: 'billing@musafirin.com',
+        phone: '+6285218300910'
       },
 
-      // Items array
-      items: [serviceOrderItem],
+      // Client
+      client: {
+        name: client.name || 'Pelanggan',
+        company: client.company || '',
+        email: client.email || '-',
+        phone: client.phone || '-',
+        address: client.address || ''
+      },
 
-      // Financial data
+      // Service Order summary
+      orderNo: serviceOrder.number || '-',
+      productName,
+      groupLeaderName: serviceOrder.groupLeaderName || '',
+      totalPeople,
+      isPaidFull,
+      isPartial,
+
+      // Items & Totals
+      items,
       subtotal: subtotal.toFixed(2),
       discount: discount.toFixed(2),
       grandTotal: grandTotal.toFixed(2),
       paidAmount: paidAmount.toFixed(2),
       balanceDue: balanceDue.toFixed(2),
 
-      // Bank information
+      // Exchange Rate (SAR to IDR)
+      hasExchangeRate,
+      grandTotalIdr,
+      balanceDueIdr,
+      exchangeRateValue,
+      exchangeRateSource,
+
+      // Payments history
+      payments: paymentsList,
+
+      // Bank Details
       bank: {
         bankName: 'Bank Syariah Indonesia',
         bankCountry: 'Indonesia',
@@ -729,7 +876,7 @@ export async function generateServiceOrderInvoicePDF(
         accountNumberOrIBAN: '7254459741'
       },
 
-      // Contact information
+      // Contact info
       billingContact: {
         email: 'billing@musafirin.com',
         phone: '+6285218300910'
@@ -737,71 +884,19 @@ export async function generateServiceOrderInvoicePDF(
 
       // Brand
       brandName: 'Musafirin',
+      brandTagline: 'We are musafirin of Baitullah',
 
-      // Base64 encoded images
-      logoBase64: logoBase64,
-      saudiRiyalSVGBase64: saudiRiyalSVGBase64
+      // Dynamic Terms
+      termsTitle,
+      termsHtml,
+      termsList,
+
+      // Assets
+      logoBase64,
+      saudiRiyalSVGBase64
     };
 
-    // Replace template variables
-    let renderedHtml = template
-      // Invoice header
-      .replace(/\{\{invoiceNo\}\}/g, templateData.invoiceNo)
-      .replace(/\{\{invoiceDate\}\}/g, templateData.invoiceDate)
-      .replace(/\{\{dueDate\}\}/g, templateData.dueDate)
-
-      // Client information
-      .replace(/\{\{client\.name\}\}/g, templateData.client.name)
-      .replace(/\{\{client\.email\}\}/g, templateData.client.email)
-      .replace(/\{\{client\.phone\}\}/g, templateData.client.phone)
-
-      // Financial totals
-      .replace(/\{\{subtotal\}\}/g, templateData.subtotal)
-      .replace(/\{\{discount\}\}/g, templateData.discount)
-      .replace(/\{\{grandTotal\}\}/g, templateData.grandTotal)
-      .replace(/\{\{paidAmount\}\}/g, templateData.paidAmount)
-      .replace(/\{\{balanceDue\}\}/g, templateData.balanceDue)
-
-      // Bank information
-      .replace(/\{\{bank\.bankName\}\}/g, templateData.bank.bankName)
-      .replace(/\{\{bank\.bankCountry\}\}/g, templateData.bank.bankCountry)
-      .replace(/\{\{bank\.accountName\}\}/g, templateData.bank.accountName)
-      .replace(/\{\{bank\.accountNumberOrIBAN\}\}/g, templateData.bank.accountNumberOrIBAN)
-
-      // Contact information
-      .replace(/\{\{billingContact\.email\}\}/g, templateData.billingContact.email)
-      .replace(/\{\{billingContact\.phone\}\}/g, templateData.billingContact.phone)
-
-      // Brand
-      .replace(/\{\{brandName\}\}/g, templateData.brandName)
-
-      // Images
-      .replace(/\{\{logoBase64\}\}/g, templateData.logoBase64)
-      .replace(/\{\{saudiRiyalSVGBase64\}\}/g, templateData.saudiRiyalSVGBase64);
-
-    // Handle items loop
-    const itemsHtml = templateData.items.map(item => `
-      <tr>
-        <td>
-          <div class="cs-font-semibold">Visa Umroh</div>
-        </td>
-        <td class="cs-text-center">${item.pax}</td>
-        <td class="cs-num">
-          <img src="data:image/svg+xml;base64,${templateData.saudiRiyalSVGBase64}" class="cs-sar-icon" alt="SAR" />
-          ${item.unitPrice.toFixed(2)}
-        </td>
-        <td class="cs-num">
-          <div class="cs-font-semibold">
-            <img src="data:image/svg+xml;base64,${templateData.saudiRiyalSVGBase64}" class="cs-sar-icon" alt="SAR" />
-            ${item.lineTotal.toFixed(2)}
-          </div>
-        </td>
-      </tr>
-    `).join('');
-
-    // Replace the items loop
-    renderedHtml = renderedHtml.replace(/\{\{#each items\}\}[\s\S]*?\{\{\/each\}\}/g, itemsHtml);
-
+    const renderedHtml = template(templateData);
     await page.setContent(renderedHtml);
 
     const pdf = await page.pdf({
@@ -815,11 +910,9 @@ export async function generateServiceOrderInvoicePDF(
       }
     });
 
-    await page.close();
     return Buffer.from(pdf);
-  } catch (error) {
+  } finally {
     await page.close();
-    throw error;
   }
 }
 
@@ -850,14 +943,7 @@ export async function generateTransportationInvoicePDF(
     const template = Handlebars.compile(templateHtml);
 
     // Load logo base64
-    const logoPath = join(process.cwd(), '..', 'logomusafirin.png');
-    let logoBase64 = '';
-    try {
-      const logoBuffer = readFileSync(logoPath);
-      logoBase64 = logoBuffer.toString('base64');
-    } catch (error) {
-      console.warn('Logo file not found, using empty logo');
-    }
+    const logoBase64 = TemplateHelpers.getLogoBase64();
 
     // Load Saudi Riyal SVG icon base64
     const saudiRiyalSVGBase64 = TemplateHelpers.getSaudiRiyalSVGBase64();
@@ -872,7 +958,7 @@ export async function generateTransportationInvoicePDF(
     const formatDateTime = (date: any) => {
       if (!date) return '';
       const d = typeof date === 'string' ? new Date(date) : date;
-      return d.toLocaleString('en-CA');
+      return d.toLocaleString('en-CA', { timeZone: 'Asia/Riyadh' });
     };
 
     // Prepare data
@@ -923,6 +1009,16 @@ export async function generateTransportationInvoicePDF(
       saudiRiyalSVGBase64
     };
 
+    // Load dynamic terms & conditions setting
+    try {
+      const { InvoiceTermsService } = await import('../services/InvoiceTermsService');
+      const termsConfig = await InvoiceTermsService.getByType('transportation');
+      (templateData as any).termsTitle = termsConfig.title || 'Syarat & Ketentuan';
+      (templateData as any).termsHtml = termsConfig.termsHtml;
+    } catch (err) {
+      console.warn('Failed to load dynamic terms for transportation invoice:', err);
+    }
+
     const renderedHtml = template(templateData);
 
     await page.setContent(renderedHtml);
@@ -967,14 +1063,7 @@ export async function generateTransportationReceiptPDF(
     const template = Handlebars.compile(templateHtml);
 
     // Load logo base64
-    const logoPath = join(process.cwd(), '..', 'logomusafirin.png');
-    let logoBase64 = '';
-    try {
-      const logoBuffer = readFileSync(logoPath);
-      logoBase64 = logoBuffer.toString('base64');
-    } catch (error) {
-      console.warn('Logo file not found, using empty logo');
-    }
+    const logoBase64 = TemplateHelpers.getLogoBase64();
 
     // Load Saudi Riyal SVG icon base64
     const saudiRiyalSVGBase64 = TemplateHelpers.getSaudiRiyalSVGBase64();
@@ -989,7 +1078,7 @@ export async function generateTransportationReceiptPDF(
     const formatDateTime = (date: any) => {
       if (!date) return '';
       const d = typeof date === 'string' ? new Date(date) : date;
-      return d.toLocaleString('en-CA');
+      return d.toLocaleString('en-CA', { timeZone: 'Asia/Riyadh' });
     };
 
     // Determine vehicle type, driver name, driver phone from the first route or combine them
@@ -1117,14 +1206,7 @@ export async function generateTransportationVoucherPDF(
     }
     const template = Handlebars.compile(templateHtml);
 
-    const logoPath = join(process.cwd(), '..', 'logomusafirin.png');
-    let logoBase64 = '';
-    try {
-      const logoBuffer = readFileSync(logoPath);
-      logoBase64 = logoBuffer.toString('base64');
-    } catch (error) {
-      console.warn('Logo file not found');
-    }
+    const logoBase64 = TemplateHelpers.getLogoBase64();
 
     const formatDate = (date: any) => {
       if (!date) return '';
@@ -1135,7 +1217,7 @@ export async function generateTransportationVoucherPDF(
     const formatDateTime = (date: any) => {
       if (!date) return '';
       const d = typeof date === 'string' ? new Date(date) : date;
-      return d.toLocaleString('en-CA');
+      return d.toLocaleString('en-CA', { timeZone: 'Asia/Riyadh' });
     };
 
     const firstRoute = routes[0] || {};
@@ -1660,33 +1742,237 @@ export async function generateManualInvoicePDF(
       }
     }
 
+    let saudiRiyalSVGBase64 = '';
+    try {
+      saudiRiyalSVGBase64 = TemplateHelpers.getSaudiRiyalSVGBase64();
+    } catch {
+      saudiRiyalSVGBase64 = '';
+    }
+
     const defaultBank = {
       bankName: 'Bank Syariah Indonesia',
       bankCountry: 'Indonesia',
-      accountName: 'PT Thalhah Insan Rabbani',
+      accountName: 'PT. Thalhah Insan Rabbani',
       accountNumberOrIBAN: '7254459741'
     };
 
-    const currency = manualInvoice.currency || 'SAR';
+    const currency = (manualInvoice.currency || 'SAR').toUpperCase();
+    const isSar = currency === 'SAR';
+    const isUsd = currency === 'USD';
+    const isIdr = currency === 'IDR';
+    let currencySymbol = 'SAR';
+    if (isUsd) currencySymbol = '$';
+    else if (isIdr) currencySymbol = 'Rp';
+
+    const subtotal = parseFloat(manualInvoice.amount) || 0;
+
+    // Fetch payments associated with this manual invoice
+    let paymentsList: any[] = manualInvoice.payments || [];
+    if ((!paymentsList || paymentsList.length === 0) && manualInvoice.id) {
+      try {
+        const { db } = await import('../db');
+        const { manualInvoicePayments } = await import('../db/schema');
+        const { eq, asc } = await import('drizzle-orm');
+        paymentsList = await db
+          .select()
+          .from(manualInvoicePayments)
+          .where(eq(manualInvoicePayments.manualInvoiceId, manualInvoice.id))
+          .orderBy(asc(manualInvoicePayments.paidAt));
+      } catch (err) {
+        console.warn('Could not query payments for manual invoice PDF:', err);
+      }
+    }
+
+    const paidAmount = paymentsList.reduce((sum: number, p: any) => sum + (parseFloat(p.amount) || 0), 0);
+    const balanceDue = Math.max(0, subtotal - paidAmount);
+    const isPaidFull = balanceDue <= 0.001 && subtotal > 0;
+    const isPartial = paidAmount > 0 && !isPaidFull;
+
+    // Number formatting helper depending on currency
+    const formatAmount = (val: number | string | null | undefined): string => {
+      const num = typeof val === 'string' ? parseFloat(val) : Number(val || 0);
+      const valid = isNaN(num) ? 0 : num;
+      if (isIdr) {
+        return new Intl.NumberFormat('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(Math.round(valid));
+      }
+      return new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(valid);
+    };
+
+    // Fetch exchange rate to IDR only if foreign currency (SAR or USD)
+    let hasExchangeRate = false;
+    let grandTotalIdr = '';
+    let balanceDueIdr = '';
+    let exchangeRateValue = '';
+    let exchangeRate = 0;
+    let exchangeRateSource = 'BCA Bank Notes - Jual';
+
+    if (isSar) {
+      try {
+        const { getCurrentSarToIdrRate, formatIdr } = await import('../services/ExchangeRateService');
+        const rateData = await getCurrentSarToIdrRate();
+        exchangeRate = rateData.rate;
+        grandTotalIdr = formatIdr(Math.round(subtotal * exchangeRate));
+        balanceDueIdr = formatIdr(Math.round(balanceDue * exchangeRate));
+        exchangeRateValue = new Intl.NumberFormat('id-ID').format(exchangeRate);
+        hasExchangeRate = true;
+      } catch (err) {
+        console.warn('Failed to fetch SAR exchange rate for manual invoice PDF:', err);
+      }
+    } else if (isUsd) {
+      try {
+        const { getCurrentUsdToIdrRate, formatIdr } = await import('../services/ExchangeRateService');
+        const rateData = await getCurrentUsdToIdrRate();
+        exchangeRate = rateData.rate;
+        grandTotalIdr = formatIdr(Math.round(subtotal * exchangeRate));
+        balanceDueIdr = formatIdr(Math.round(balanceDue * exchangeRate));
+        exchangeRateValue = new Intl.NumberFormat('id-ID').format(exchangeRate);
+        hasExchangeRate = true;
+      } catch (err) {
+        console.warn('Failed to fetch USD exchange rate for manual invoice PDF:', err);
+      }
+    } else {
+      // IDR - Already in Rupiah, no secondary conversion needed
+      hasExchangeRate = false;
+    }
+
+    // Build dynamic payment schedule (termin pembayaran) based on configured paymentTerms
+    const { formatIdr } = await import('../services/ExchangeRateService');
+    const paymentSchedule: any[] = [];
+    const hasPaymentTerms = Array.isArray(manualInvoice.paymentTerms) && manualInvoice.paymentTerms.length > 0;
+
+    if (hasPaymentTerms) {
+      const configuredTerms: any[] = manualInvoice.paymentTerms;
+      const totalPaidCount = paymentsList.length;
+      let runningRemainingBalance = balanceDue;
+
+      configuredTerms.forEach((term: any, idx: number) => {
+        if (idx < totalPaidCount) {
+          // Term has an actual recorded payment
+          const p = paymentsList[idx];
+          const pAmount = parseFloat(p.amount) || 0;
+          const terminNum = p.meta?.termin || term.termNumber || (idx + 1);
+          const isThisPaymentFull = isPaidFull && idx === totalPaidCount - 1;
+          let terminLabel = p.meta?.terminLabel || term.label;
+          if (!terminLabel) {
+            if (isThisPaymentFull && terminNum === 1) {
+              terminLabel = 'Pelunasan (Lunas Penuh)';
+            } else if (isThisPaymentFull) {
+              terminLabel = `Termin #${terminNum} (Pelunasan)`;
+            } else if (terminNum === 1) {
+              terminLabel = 'Termin #1 (Uang Muka / DP)';
+            } else {
+              terminLabel = `Termin #${terminNum}`;
+            }
+          }
+          const pMeta = p.meta || {};
+          const termMeta = term || {};
+          // Locked IDR amount: check payment meta first, then term, then fallback to current exchange rate
+          let termIdrText = '';
+          if (pMeta.idrAmount && !isNaN(parseFloat(pMeta.idrAmount))) {
+            termIdrText = formatIdr(Math.round(parseFloat(pMeta.idrAmount)));
+          } else if (pMeta.exchangeRate && !isNaN(parseFloat(pMeta.exchangeRate))) {
+            termIdrText = formatIdr(Math.round(pAmount * parseFloat(pMeta.exchangeRate)));
+          } else if (termMeta.idrAmount && !isNaN(parseFloat(termMeta.idrAmount))) {
+            termIdrText = formatIdr(Math.round(parseFloat(termMeta.idrAmount)));
+          } else if (termMeta.exchangeRate && !isNaN(parseFloat(termMeta.exchangeRate))) {
+            termIdrText = formatIdr(Math.round(pAmount * parseFloat(termMeta.exchangeRate)));
+          } else if (exchangeRate > 0) {
+            termIdrText = formatIdr(Math.round(pAmount * exchangeRate));
+          }
+
+          paymentSchedule.push({
+            terminLabel,
+            date: TemplateHelpers.formatDate(p.paidAt || p.createdAt || new Date()),
+            method: (p.method || 'Bank Transfer').toUpperCase(),
+            reference: p.referenceNumber || p.meta?.referenceNumber || '',
+            amountFormatted: formatAmount(pAmount),
+            amountIdr: isIdr ? '' : termIdrText,
+            isPaid: true,
+            statusText: 'Lunas',
+          });
+        } else {
+          // Term is pending/scheduled
+          if (runningRemainingBalance > 0.001) {
+            const isLastConfiguredTerm = idx === configuredTerms.length - 1;
+            const plannedTermAmount = parseFloat(term.amount) || 0;
+            const termAllocated = isLastConfiguredTerm
+              ? runningRemainingBalance
+              : Math.min(runningRemainingBalance, plannedTermAmount > 0 ? plannedTermAmount : Math.round((parseFloat(term.percentage || 0) / 100) * subtotal * 100) / 100);
+
+            runningRemainingBalance = Math.max(0, runningRemainingBalance - termAllocated);
+
+            let pendingIdrText = '';
+            if (term.idrAmount && !isNaN(parseFloat(term.idrAmount))) {
+              pendingIdrText = formatIdr(Math.round(parseFloat(term.idrAmount)));
+            } else if (term.exchangeRate && !isNaN(parseFloat(term.exchangeRate))) {
+              pendingIdrText = formatIdr(Math.round(termAllocated * parseFloat(term.exchangeRate)));
+            } else if (exchangeRate > 0) {
+              pendingIdrText = formatIdr(Math.round(termAllocated * exchangeRate));
+            }
+
+            paymentSchedule.push({
+              terminLabel: term.label || `Termin #${term.termNumber || idx + 1}`,
+              date: TemplateHelpers.formatDate(term.dueDate || manualInvoice.dueDate || new Date()),
+              method: 'Menunggu Pembayaran',
+              reference: '',
+              amountFormatted: formatAmount(termAllocated),
+              amountIdr: isIdr ? '' : pendingIdrText,
+              isPaid: false,
+              statusText: 'Menunggu',
+            });
+          }
+        }
+      });
+
+      // If there are extra payments beyond configured terms
+      if (totalPaidCount > configuredTerms.length) {
+        for (let i = configuredTerms.length; i < totalPaidCount; i++) {
+          const p = paymentsList[i];
+          const pAmount = parseFloat(p.amount) || 0;
+          const pMeta = p.meta || {};
+          let extraIdrText = '';
+          if (pMeta.idrAmount && !isNaN(parseFloat(pMeta.idrAmount))) {
+            extraIdrText = formatIdr(Math.round(parseFloat(pMeta.idrAmount)));
+          } else if (pMeta.exchangeRate && !isNaN(parseFloat(pMeta.exchangeRate))) {
+            extraIdrText = formatIdr(Math.round(pAmount * parseFloat(pMeta.exchangeRate)));
+          } else if (exchangeRate > 0) {
+            extraIdrText = formatIdr(Math.round(pAmount * exchangeRate));
+          }
+          paymentSchedule.push({
+            terminLabel: p.meta?.terminLabel || `Termin #${i + 1}`,
+            date: TemplateHelpers.formatDate(p.paidAt || p.createdAt || new Date()),
+            method: (p.method || 'Bank Transfer').toUpperCase(),
+            reference: p.referenceNumber || p.meta?.referenceNumber || '',
+            amountFormatted: formatAmount(pAmount),
+            amountIdr: isIdr ? '' : extraIdrText,
+            isPaid: true,
+            statusText: 'Lunas',
+          });
+        }
+      }
+    }
 
     const items = (manualInvoice.items || []).map((item: any, idx: number) => ({
       no: idx + 1,
       description: item.description,
       quantity: item.quantity,
-      unitPriceFormatted: TemplateHelpers.formatCurrency(item.unitPrice),
-      subtotalFormatted: TemplateHelpers.formatCurrency(item.subtotal),
+      unitPriceFormatted: formatAmount(item.unitPrice),
+      subtotalFormatted: formatAmount(item.subtotal ?? item.total ?? (Number(item.unitPrice || 0) * Number(item.quantity || 1))),
       notes: item.notes || ''
     }));
 
     const data = {
       brandName: 'Musafirin',
-      brandTagline: 'Atur Sendiri Perjalanan Ibadahmu',
+      brandTagline: 'We are musafirin of Baitullah',
       logoBase64,
+      saudiRiyalSVGBase64,
       invoiceNo: manualInvoice.number,
       invoiceDate: TemplateHelpers.formatDate(manualInvoice.issueDate),
       dueDate: TemplateHelpers.formatDate(manualInvoice.dueDate),
       status: (manualInvoice.status || 'DRAFT').toUpperCase(),
-      title: manualInvoice.title || '',
+      isPaidFull,
+      isPartial,
+      title: manualInvoice.title || 'Tagihan Layanan',
       client: {
         name: manualInvoice.clientName,
         email: manualInvoice.clientEmail || '',
@@ -1694,12 +1980,40 @@ export async function generateManualInvoicePDF(
         address: manualInvoice.clientAddress || ''
       },
       currency,
+      currencySymbol,
+      isSar,
+      isUsd,
+      isIdr,
       items,
-      subtotalFormatted: TemplateHelpers.formatCurrency(manualInvoice.amount),
-      grandTotalFormatted: TemplateHelpers.formatCurrency(manualInvoice.amount),
+      subtotal: formatAmount(subtotal),
+      grandTotal: formatAmount(subtotal),
+      paidAmount: formatAmount(paidAmount),
+      balanceDue: formatAmount(balanceDue),
+      hasExchangeRate,
+      grandTotalIdr,
+      balanceDueIdr,
+      exchangeRateValue,
+      exchangeRateSource,
+      hasPaymentTerms,
+      paymentSchedule,
       notes: manualInvoice.notes || '',
-      bank: defaultBank
+      bank: defaultBank,
+      billingContact: {
+        email: 'finance@musafirin.co',
+        phone: '+62 852-1830-0910'
+      },
+      termsTitle: 'Ketentuan Pemesanan',
+      termsHtml: '',
     };
+
+    try {
+      const { InvoiceTermsService } = await import('../services/InvoiceTermsService');
+      const termsConfig = await InvoiceTermsService.getByType('manual');
+      data.termsTitle = termsConfig.title || 'Ketentuan Pemesanan';
+      data.termsHtml = termsConfig.termsHtml;
+    } catch (err) {
+      console.warn('Failed to load terms for manual invoice PDF:', err);
+    }
 
     const html = template(data);
     await page.setContent(html);
@@ -1729,4 +2043,151 @@ export async function generateManualInvoicePDF(
     await page.close();
   }
 }
+
+// Generate Manual Invoice Receipt PDF
+export async function generateManualInvoiceReceiptPDF(
+  receiptReq: any,
+  manualInvoiceReq: any,
+  clientReq?: any
+): Promise<Buffer> {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+
+  try {
+    const { readFileSync } = await import('fs');
+    const Handlebars = (await import('handlebars')).default || (await import('handlebars'));
+
+    const templatePath = getTemplatePath('kwitansi.html');
+    const templateSource = readFileSync(templatePath, 'utf-8');
+    const template = Handlebars.compile(templateSource);
+
+    const logoBase64 = TemplateHelpers.getLogoBase64();
+    const saudiRiyalSVGBase64 = TemplateHelpers.getSaudiRiyalSVGBase64();
+
+    let signatureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    try {
+      const signaturePath = getClientPublicPath('ttd.png');
+      signatureBase64 = readFileSync(signaturePath).toString('base64');
+    } catch (e) {
+      console.warn('Signature image not found, using transparent fallback');
+    }
+
+    const formatDate = (date: any) => {
+      if (!date) return '';
+      const d = typeof date === 'string' ? new Date(date) : date;
+      return d.toLocaleDateString('en-GB');
+    };
+
+    const receiptDateStr = formatDate(receiptReq.issueDate || receiptReq.createdAt || new Date());
+
+    const totalInvoiceNum = parseFloat(receiptReq.totalAmount || manualInvoiceReq?.amount || '0');
+    const currentPaymentNum = parseFloat(receiptReq.paidAmount || '0');
+    const balanceDueNum = parseFloat(receiptReq.balanceDue || '0');
+
+    let cumulativePaidNum = totalInvoiceNum - balanceDueNum;
+    if (isNaN(cumulativePaidNum) || cumulativePaidNum < currentPaymentNum) {
+      cumulativePaidNum = currentPaymentNum;
+    }
+
+    const terminNumber = receiptReq.meta?.termin || 1;
+    const isPaidFull = balanceDueNum <= 0;
+    let terminBadge = receiptReq.meta?.terminLabel || `Termin #${terminNumber}`;
+    if (!receiptReq.meta?.terminLabel) {
+      if (isPaidFull && terminNumber === 1) {
+        terminBadge = 'Pelunasan (Lunas Penuh)';
+      } else if (isPaidFull) {
+        terminBadge = `Termin #${terminNumber} (Pelunasan)`;
+      } else if (terminNumber === 1) {
+        terminBadge = 'Termin #1 (Uang Muka / DP)';
+      }
+    }
+
+    const invoiceTitle = manualInvoiceReq?.title || 'Invoice Manual';
+    const paymentTitle = `Pembayaran ${invoiceTitle}`;
+    const paymentDesc = receiptReq.meta?.description || manualInvoiceReq?.notes || '';
+    const refNumber = receiptReq.meta?.referenceNumber || '-';
+    const rawMethod = receiptReq.meta?.paymentMethod || receiptReq.meta?.method || 'bank_transfer';
+    const methodStr = rawMethod === 'deposit' ? 'Saldo Deposit' : rawMethod === 'cash' ? 'Tunai / Cash' : 'Transfer Bank';
+
+    const itemsSummary = Array.isArray(manualInvoiceReq?.items)
+      ? manualInvoiceReq.items.map((i: any) => `${i.description} (${i.quantity}x)`).join(', ')
+      : '';
+
+    const receiptMeta = receiptReq.meta || {};
+    let idrAmountText = '';
+    let exchangeRateText = '';
+    if (receiptMeta.idrAmount && !isNaN(parseFloat(receiptMeta.idrAmount))) {
+      idrAmountText = new Intl.NumberFormat('id-ID').format(Math.round(parseFloat(receiptMeta.idrAmount)));
+    }
+    if (receiptMeta.exchangeRate && !isNaN(parseFloat(receiptMeta.exchangeRate))) {
+      exchangeRateText = new Intl.NumberFormat('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(parseFloat(receiptMeta.exchangeRate));
+    }
+
+    const templateData = {
+      receiptNo: receiptReq.number || '',
+      receiptDate: receiptDateStr,
+      payer: {
+        name: receiptReq.payerName || manualInvoiceReq?.clientName || clientReq?.name || '',
+        email: receiptReq.payerEmail || manualInvoiceReq?.clientEmail || clientReq?.email || '-',
+        phone: receiptReq.payerPhone || manualInvoiceReq?.clientPhone || clientReq?.phone || '-',
+        address: receiptReq.payerAddress || manualInvoiceReq?.clientAddress || clientReq?.address || '-',
+      },
+      invoice: {
+        invoiceNo: manualInvoiceReq?.number || '-',
+        invoiceDate: manualInvoiceReq?.issueDate ? formatDate(manualInvoiceReq.issueDate) : '-',
+      },
+      hotelName: invoiceTitle,
+      hotelAddress: itemsSummary ? `Layanan: ${itemsSummary}` : '',
+      terminBadge,
+      isPaidFull,
+      idrAmountText,
+      exchangeRateText,
+      payments: [
+        {
+          label: paymentTitle,
+          terminBadge,
+          date: receiptDateStr,
+          description: paymentDesc,
+          details: itemsSummary ? `Rincian: ${itemsSummary}` : '',
+          method: methodStr,
+          transactionId: refNumber,
+          amount: currentPaymentNum.toFixed(2),
+        }
+      ],
+      totals: {
+        invoiceAmount: totalInvoiceNum.toFixed(2),
+        currentPaymentAmount: currentPaymentNum.toFixed(2),
+        paidAmount: cumulativePaidNum.toFixed(2),
+        balanceDue: balanceDueNum.toFixed(2),
+      },
+      bank: {
+        bankName: 'Bank Syariah Indonesia',
+        bankCountry: 'Indonesia',
+        accountName: 'PT Thalhah Insan Rabbani',
+        accountNumberOrIBAN: '7254459741',
+      },
+      notes: receiptReq.notes || manualInvoiceReq?.notes || '',
+      brandName: 'Musafirin',
+      logoBase64,
+      saudiRiyalSVGBase64,
+      signatureBase64,
+    };
+
+    const renderedHtml = template(templateData);
+    await page.setContent(renderedHtml, { waitUntil: 'networkidle0' });
+    const pdf = await page.pdf({
+      format: 'A4',
+      printBackground: true,
+      margin: { top: '20px', right: '20px', bottom: '20px', left: '20px' }
+    });
+
+    return Buffer.from(pdf);
+  } catch (error) {
+    console.error('Error generating manual invoice receipt PDF:', error);
+    throw error;
+  } finally {
+    await page.close();
+  }
+}
+
 

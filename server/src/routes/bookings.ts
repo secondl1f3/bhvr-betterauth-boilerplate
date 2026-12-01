@@ -1,12 +1,15 @@
 import { Hono } from 'hono';
 import { eq, desc, sql, inArray } from 'drizzle-orm';
 import { db } from '../db';
-import { bookings, bookingItems, bookingItemPricingPeriods, clients, clientDeposits, depositTransactions, invoices, invoicePayments, receipts, vouchers, operationalCosts } from '../db/schema';
+import { bookings, bookingItems, bookingItemPricingPeriods, clients, clientDeposits, depositTransactions, invoices, invoicePayments, receipts, vouchers, operationalCosts, notificationLogs } from '../db/schema';
 import { requireAdmin } from '../middleware/auth';
 import { generateBookingCode } from '../utils/pdf';
 import type { NewBooking, NewBookingItem, NewBookingItemPricingPeriod, NewClient, NewDepositTransaction, NewInvoicePayment } from '../db/schema';
 import { ReceiptService } from '../services/ReceiptService';
 import { notifyAdminNewBooking } from '../lib/notification';
+import { getOperationalDateString, getOperationalTodayBoundaries, getArrivalWindowBoundaries, getDaysUntilArrival } from '../lib/date';
+import { notificationService } from '../services/NotificationService';
+import { getMuthowifArrivals, getTransportationArrivals } from '../lib/serviceArrivals';
 
 const bookingRoutes = new Hono();
 const receiptService = new ReceiptService();
@@ -16,6 +19,7 @@ bookingRoutes.get('/', requireAdmin, async (c) => {
   try {
     const unlinked = c.req.query('unlinked') === 'true';
     const clientId = c.req.query('clientId');
+    const includePast = c.req.query('includePast') === 'true';
     
     // Build where conditions
     const conditions = [];
@@ -24,6 +28,11 @@ bookingRoutes.get('/', requireAdmin, async (c) => {
     }
     if (clientId) {
       conditions.push(eq(bookings.clientId, parseInt(clientId)));
+    }
+    if (!includePast) {
+      const { todayStr } = getOperationalTodayBoundaries();
+      // By default hide bookings where check-in date has already passed in Asia/Riyadh
+      conditions.push(sql`DATE(${bookings.checkIn}) >= ${todayStr}::date`);
     }
     
     // Query bookings table using Drizzle
@@ -41,6 +50,7 @@ bookingRoutes.get('/', requireAdmin, async (c) => {
         bookingStatus: bookings.bookingStatus,
         mealPlan: bookings.mealPlan,
         hotelConfirmationNo: bookings.hotelConfirmationNo,
+        source: bookings.source,
         createdAt: bookings.createdAt,
         updatedAt: bookings.updatedAt,
         meta: bookings.meta,
@@ -105,6 +115,7 @@ bookingRoutes.get('/', requireAdmin, async (c) => {
         bookingStatus: booking.bookingStatus,
         mealPlan: booking.mealPlan,
         hotelConfirmationNo: booking.hotelConfirmationNo,
+        source: booking.source,
         createdAt: booking.createdAt,
         updatedAt: booking.updatedAt,
         meta: booking.meta,
@@ -119,6 +130,326 @@ bookingRoutes.get('/', requireAdmin, async (c) => {
   } catch (error) {
     console.error('Error fetching bookings:', error);
     return c.json({ error: 'Failed to fetch bookings' }, 500);
+  }
+});
+
+// GET /api/bookings/arrivals - Upcoming arrivals for operations staff (Next 14 days default)
+bookingRoutes.get('/arrivals', requireAdmin, async (c) => {
+  try {
+    const { startStr: defaultStart, endStr: defaultEnd } = getArrivalWindowBoundaries(14);
+    const from = c.req.query('from') || defaultStart;
+    const to = c.req.query('to') || defaultEnd;
+    const city = c.req.query('city');
+    const hotel = c.req.query('hotel');
+    const paymentStatus = c.req.query('paymentStatus');
+    const voucherStatus = c.req.query('voucherStatus');
+    const search = c.req.query('search');
+    const serviceType = c.req.query('serviceType');
+
+    const conditions = [
+      sql`DATE(${bookings.checkIn}) >= ${from}::date`,
+      sql`DATE(${bookings.checkIn}) <= ${to}::date`,
+      sql`${bookings.bookingStatus} != 'cancelled'`,
+    ];
+
+    if (city && city !== 'all') {
+      conditions.push(eq(bookings.city, city as any));
+    }
+    if (paymentStatus && paymentStatus !== 'all') {
+      conditions.push(eq(bookings.paymentStatus, paymentStatus as any));
+    }
+
+    const whereClause = sql`${conditions.reduce((acc, cond, i) => i === 0 ? cond : sql`${acc} AND ${cond}`, sql``)}`;
+
+    const rows = await db
+      .select({
+        id: bookings.id,
+        code: bookings.code,
+        clientId: bookings.clientId,
+        hotelName: bookings.hotelName,
+        city: bookings.city,
+        checkIn: bookings.checkIn,
+        checkOut: bookings.checkOut,
+        totalAmount: bookings.totalAmount,
+        paymentStatus: bookings.paymentStatus,
+        bookingStatus: bookings.bookingStatus,
+        hotelConfirmationNo: bookings.hotelConfirmationNo,
+        source: bookings.source,
+        meta: bookings.meta,
+        clientName: clients.name,
+        clientEmail: clients.email,
+        clientPhone: clients.phone,
+      })
+      .from(bookings)
+      .leftJoin(clients, eq(bookings.clientId, clients.id))
+      .where(whereClause)
+      .orderBy(bookings.checkIn, bookings.city, bookings.hotelName, bookings.id);
+
+    const bookingIds = rows.map((r) => r.id);
+
+    // Eager-load items, vouchers, notification logs to avoid N+1 queries
+    let itemsByBookingId: Record<number, any[]> = {};
+    let vouchersByBookingId: Record<number, any> = {};
+    let latestLogsByBookingId: Record<number, Record<string, any>> = {};
+
+    if (bookingIds.length > 0) {
+      const [items, vList, logs] = await Promise.all([
+        db.select().from(bookingItems).where(inArray(bookingItems.bookingId, bookingIds)),
+        db.select().from(vouchers).where(inArray(vouchers.bookingId, bookingIds)),
+        db.select().from(notificationLogs).where(inArray(notificationLogs.bookingId, bookingIds)).orderBy(desc(notificationLogs.createdAt)),
+      ]);
+
+      items.forEach((it) => {
+        const bucket = itemsByBookingId[it.bookingId] ?? [];
+        bucket.push(it);
+        itemsByBookingId[it.bookingId] = bucket;
+      });
+
+      vList.forEach((v) => {
+        vouchersByBookingId[v.bookingId] = v;
+      });
+
+      logs.forEach((log) => {
+        const bookingLogs = latestLogsByBookingId[log.bookingId] ?? {};
+        const key = `${log.type}_${log.channel}`;
+        if (!bookingLogs[key]) {
+          bookingLogs[key] = log;
+        }
+        latestLogsByBookingId[log.bookingId] = bookingLogs;
+      });
+    }
+
+    const todayStr = getOperationalDateString();
+
+    const hotelArrivals = rows.map((b) => {
+      const meta = (b.meta as Record<string, any>) || {};
+      const guestName = (typeof meta.guestName === 'string' && meta.guestName.trim()) ? meta.guestName.trim() : (b.clientName ?? '');
+      const guestEmail = (typeof meta.guestEmail === 'string' && meta.guestEmail.trim()) ? meta.guestEmail.trim() : (b.clientEmail ?? '');
+      const guestPhone = (typeof meta.guestPhone === 'string' && meta.guestPhone.trim()) ? meta.guestPhone.trim() : (b.clientPhone ?? '');
+      const notes = meta.specialRequests || meta.notes || '';
+
+      const items = itemsByBookingId[b.id] || [];
+      const totalRooms = items.reduce((sum, item) => sum + (item.roomCount || 0), 0);
+      const roomSummary = items.map((item) => `${item.roomCount}x ${item.roomType}`).join(', ') || 'Standard Room';
+      const pax = meta.numberOfGuests || (totalRooms > 0 ? totalRooms * 2 : 2);
+
+      const voucher = vouchersByBookingId[b.id] || null;
+      const bLogs = latestLogsByBookingId[b.id] || {};
+      const hasSentVoucherLog = bLogs['voucher_email']?.status === 'sent' || bLogs['voucher_whatsapp']?.status === 'sent';
+
+      let computedVoucherStatus: 'sent' | 'ready_not_sent' | 'not_ready' = 'not_ready';
+      if (voucher) {
+        if (voucher.sentAt || hasSentVoucherLog) {
+          computedVoucherStatus = 'sent';
+        } else {
+          computedVoucherStatus = 'ready_not_sent';
+        }
+      }
+
+      const daysUntilArrival = getDaysUntilArrival(b.checkIn, todayStr);
+      const isHcnMissing = !b.hotelConfirmationNo || b.hotelConfirmationNo.trim() === '';
+      const isHcnUrgent = daysUntilArrival >= 0 && daysUntilArrival <= 3 && isHcnMissing;
+      const isUrgent = daysUntilArrival >= 0 && daysUntilArrival <= 3 && (b.paymentStatus !== 'paid' || computedVoucherStatus !== 'sent' || isHcnMissing);
+
+      return {
+        serviceType: 'hotel' as const,
+        uid: `hotel-${b.id}`,
+        id: b.id,
+        code: b.code,
+        clientId: b.clientId,
+        clientName: b.clientName || 'Direct Customer',
+        clientEmail: b.clientEmail || '',
+        clientPhone: b.clientPhone || '',
+        guestName,
+        guestEmail,
+        guestPhone,
+        hotelName: b.hotelName,
+        city: b.city,
+        checkIn: b.checkIn,
+        checkOut: b.checkOut,
+        totalAmount: b.totalAmount,
+        paymentStatus: b.paymentStatus,
+        hotelConfirmationNo: b.hotelConfirmationNo || null,
+        source: b.source || null,
+        notes,
+        totalRooms,
+        roomSummary,
+        pax,
+        daysUntilArrival,
+        urgency: isUrgent ? 'critical' : (daysUntilArrival <= 3 ? 'warning' : 'normal'),
+        isHcnMissing,
+        isHcnUrgent,
+        voucherStatus: computedVoucherStatus,
+        voucherNumber: voucher?.number || null,
+        voucherPdfUrl: voucher?.pdfUrl || null,
+        voucherSentAt: voucher?.sentAt || null,
+        eventTime: null,
+        location: null,
+        serviceDetail: null,
+        assigneeName: null,
+        assigneePhone: null,
+        isAssigneeMissing: false,
+        notificationSummary: {
+          paymentEmail: bLogs['payment_confirmation_email']?.status || 'none',
+          paymentWhatsApp: bLogs['payment_confirmation_whatsapp']?.status || 'none',
+          voucherEmail: bLogs['voucher_email']?.status || 'none',
+          voucherWhatsApp: bLogs['voucher_whatsapp']?.status || 'none',
+        },
+      };
+    });
+
+    // Merge muthowif & transportation schedules into the same operational board
+    const [muthowifArrivals, transportationArrivals] = await Promise.all([
+      getMuthowifArrivals(from, to, todayStr),
+      getTransportationArrivals(from, to, todayStr),
+    ]);
+
+    type UnifiedArrival = (typeof hotelArrivals)[number] | (typeof muthowifArrivals)[number] | (typeof transportationArrivals)[number];
+    let arrivals: UnifiedArrival[] = [...hotelArrivals, ...muthowifArrivals, ...transportationArrivals];
+
+    // Non-hotel services have no city column; match the city against their location text instead
+    if (city && city !== 'all') {
+      const q = city.toLowerCase();
+      arrivals = arrivals.filter((a) => a.serviceType === 'hotel' || (a.location || '').toLowerCase().includes(q));
+    }
+
+    if (paymentStatus && paymentStatus !== 'all') {
+      arrivals = arrivals.filter((a) => a.paymentStatus === paymentStatus);
+    }
+
+    // In-memory filters
+    if (hotel && hotel.trim()) {
+      const q = hotel.toLowerCase();
+      arrivals = arrivals.filter((a) => a.hotelName.toLowerCase().includes(q));
+    }
+
+    if (voucherStatus && voucherStatus !== 'all') {
+      // Muthowif/transport vouchers are only issued (no delivery tracking), treat them as sent
+      arrivals = arrivals.filter((a) =>
+        voucherStatus === 'sent' ? (a.voucherStatus === 'sent' || a.voucherStatus === 'issued') : a.voucherStatus === voucherStatus
+      );
+    }
+
+    if (search && search.trim()) {
+      const q = search.toLowerCase();
+      arrivals = arrivals.filter((a) =>
+        a.code.toLowerCase().includes(q) ||
+        a.guestName.toLowerCase().includes(q) ||
+        a.clientName.toLowerCase().includes(q) ||
+        (a.hotelConfirmationNo && a.hotelConfirmationNo.toLowerCase().includes(q)) ||
+        (a.source && a.source.toLowerCase().includes(q)) ||
+        (a.guestPhone && a.guestPhone.includes(q)) ||
+        a.hotelName.toLowerCase().includes(q) ||
+        (a.location && a.location.toLowerCase().includes(q)) ||
+        (a.assigneeName && a.assigneeName.toLowerCase().includes(q))
+      );
+    }
+
+    // Counts per service are computed before the service filter so the tabs stay informative
+    const countsByServiceType = {
+      hotel: arrivals.filter((a) => a.serviceType === 'hotel').length,
+      muthowif: arrivals.filter((a) => a.serviceType === 'muthowif').length,
+      transportation: arrivals.filter((a) => a.serviceType === 'transportation').length,
+    };
+
+    if (serviceType && serviceType !== 'all') {
+      arrivals = arrivals.filter((a) => a.serviceType === serviceType);
+    }
+
+    arrivals.sort((a, b) => new Date(a.checkIn).getTime() - new Date(b.checkIn).getTime());
+
+    // Operational summary calculations
+    const summary = {
+      totalArrivals: arrivals.length,
+      todayArrivals: arrivals.filter((a) => a.daysUntilArrival === 0).length,
+      next3DaysArrivals: arrivals.filter((a) => a.daysUntilArrival >= 0 && a.daysUntilArrival <= 3).length,
+      missingHcnCount: arrivals.filter((a) => a.isHcnMissing).length,
+      urgentMissingHcnCount: arrivals.filter((a) => a.isHcnUrgent).length,
+      voucherNotSentCount: arrivals.filter((a) => a.voucherStatus !== 'sent' && a.voucherStatus !== 'issued').length,
+      paymentIncompleteCount: arrivals.filter((a) => a.paymentStatus !== 'paid').length,
+      missingAssigneeCount: arrivals.filter((a) => a.isAssigneeMissing).length,
+      urgentMissingAssigneeCount: arrivals.filter((a) => a.isAssigneeMissing && a.daysUntilArrival >= 0 && a.daysUntilArrival <= 3).length,
+      countsByServiceType,
+      windowPeriod: {
+        from,
+        to,
+        printedAt: new Date().toISOString(),
+      },
+    };
+
+    return c.json({
+      success: true,
+      data: arrivals,
+      summary,
+    });
+  } catch (error) {
+    console.error('Error fetching upcoming arrivals:', error);
+    return c.json({ error: 'Failed to fetch upcoming arrivals' }, 500);
+  }
+});
+
+// GET /api/bookings/:id/notifications - Get all notification delivery logs for a booking
+bookingRoutes.get('/:id/notifications', requireAdmin, async (c) => {
+  try {
+    const idParam = c.req.param('id').replace(/["']/g, '');
+    const bookingId = parseInt(idParam, 10);
+    if (isNaN(bookingId)) {
+      return c.json({ error: 'Invalid booking ID' }, 400);
+    }
+
+    const logs = await notificationService.getBookingNotifications(bookingId);
+    return c.json({
+      success: true,
+      data: logs,
+    });
+  } catch (error) {
+    console.error('Error fetching notification logs:', error);
+    return c.json({ error: 'Failed to fetch notification logs' }, 500);
+  }
+});
+
+// POST /api/bookings/:id/notifications/send - Send or resend transactional notifications
+bookingRoutes.post('/:id/notifications/send', requireAdmin, async (c) => {
+  try {
+    const idParam = c.req.param('id').replace(/["']/g, '');
+    const bookingId = parseInt(idParam, 10);
+    if (isNaN(bookingId)) {
+      return c.json({ error: 'Invalid booking ID' }, 400);
+    }
+
+    const body = await c.req.json();
+    const { type, channels, forceResend } = body;
+
+    if (!type || !['payment_confirmation', 'voucher'].includes(type)) {
+      return c.json({ error: "Invalid notification type. Must be 'payment_confirmation' or 'voucher'" }, 400);
+    }
+
+    if (type === 'payment_confirmation') {
+      const result = await notificationService.sendPaymentConfirmation({
+        bookingId,
+        channels: channels && channels.length > 0 ? channels : ['email', 'whatsapp'],
+        forceResend: Boolean(forceResend),
+      });
+      return c.json({
+        success: true,
+        data: result,
+        message: 'Payment confirmation dispatch completed',
+      });
+    } else {
+      const result = await notificationService.sendVoucher({
+        bookingId,
+        channels: channels && channels.length > 0 ? channels : ['email', 'whatsapp'],
+        forceResend: Boolean(forceResend),
+      });
+      return c.json({
+        success: true,
+        data: result,
+        message: 'Voucher notification dispatch completed',
+      });
+    }
+  } catch (error: any) {
+    console.error('Error sending notification:', error);
+    return c.json({ error: error?.message || 'Failed to send notification' }, 500);
   }
 });
 
@@ -147,6 +478,7 @@ bookingRoutes.get('/:id', requireAdmin, async (c) => {
         bookingStatus: bookings.bookingStatus,
         mealPlan: bookings.mealPlan,
         hotelConfirmationNo: bookings.hotelConfirmationNo,
+        source: bookings.source,
         meta: bookings.meta,
         createdAt: bookings.createdAt,
         updatedAt: bookings.updatedAt,
@@ -218,6 +550,7 @@ bookingRoutes.get('/:id', requireAdmin, async (c) => {
       bookingStatus: bookingData.bookingStatus,
       mealPlan: bookingData.mealPlan,
       hotelConfirmationNo: bookingData.hotelConfirmationNo,
+      source: bookingData.source,
       meta: bookingData.meta,
       createdAt: bookingData.createdAt,
       updatedAt: bookingData.updatedAt,
@@ -449,6 +782,8 @@ bookingRoutes.post('/', requireAdmin, async (c) => {
         totalAmount: totalAmount.toString(),
         paymentStatus,
         bookingStatus: booking.bookingStatus || 'pending',
+        hotelConfirmationNo: booking.hotelConfirmationNo || null,
+        source: booking.source || body.source || null,
         meta: bookingMeta,
       };
 
@@ -693,13 +1028,38 @@ bookingRoutes.put('/:id', requireAdmin, async (c) => {
       return c.json({ error: 'Booking not found' }, 404);
     }
 
+    // Recalculate accurate totalAmount based on nights and rooms
+    const checkIn = new Date(checkInDate);
+    const checkOut = new Date(checkOutDate);
+    const diffDays = Math.ceil((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24));
+    const nights = diffDays > 0 ? diffDays : 1;
+
+    let calculatedTotal = 0;
+    if (Array.isArray(roomsData) && roomsData.length > 0) {
+      for (const room of roomsData) {
+        if (room.pricingPeriods && room.pricingPeriods.length > 0) {
+          const roomTotal = room.pricingPeriods.reduce((sum: number, p: any) => sum + (parseFloat(p.subtotal) || 0), 0);
+          calculatedTotal += roomTotal * (room.roomCount || 1);
+        } else {
+          calculatedTotal += (parseFloat(room.unitPrice) || 0) * (room.roomCount || 1) * nights;
+        }
+      }
+    }
+
+    const finalTotalAmount = calculatedTotal > 0 ? calculatedTotal : (parseFloat(totalAmount) || 0);
+
     // Update booking information & preserve existing metadata (e.g. payments)
     const existingMeta = (existingBooking[0]?.meta as Record<string, any>) || {};
+    const paidAmount = Array.isArray(existingMeta.payments)
+      ? existingMeta.payments.reduce((sum: number, p: any) => sum + (parseFloat(p.amount) || 0), 0)
+      : 0;
+
     const metaData: Record<string, any> = {
       ...existingMeta,
       guestName,
       guestEmail: guestEmail || '',
       guestPhone: guestPhone || '',
+      remainingBalance: Math.max(0, finalTotalAmount - paidAmount),
     };
     if (specialRequests !== undefined) {
       metaData.specialRequests = specialRequests;
@@ -709,9 +1069,9 @@ bookingRoutes.put('/:id', requireAdmin, async (c) => {
     }
 
     const updatePayload: any = {
-      checkIn: new Date(checkInDate),
-      checkOut: new Date(checkOutDate),
-      totalAmount: totalAmount.toString(),
+      checkIn,
+      checkOut,
+      totalAmount: finalTotalAmount.toFixed(2),
       bookingStatus: status || 'pending',
       mealPlan: mealPlan || 'Room Only',
       meta: metaData,
@@ -720,6 +1080,7 @@ bookingRoutes.put('/:id', requireAdmin, async (c) => {
 
     if (hotelName) updatePayload.hotelName = hotelName;
     if (city) updatePayload.city = city;
+    if (body.source !== undefined) updatePayload.source = body.source ? body.source.trim() : null;
 
     const [updatedBooking] = await db
       .update(bookings)
@@ -868,7 +1229,7 @@ bookingRoutes.patch('/:id', requireAdmin, async (c) => {
     const idParam = c.req.param('id').replace(/["']/g, '');
     const bookingId = parseInt(idParam);
     const body = await c.req.json();
-    const { paymentStatus, bookingStatus, hotelConfirmationNo } = body;
+    const { paymentStatus, bookingStatus, hotelConfirmationNo, source } = body;
 
     if (!bookingId || isNaN(bookingId)) {
       return c.json({ error: 'Invalid booking ID' }, 400);
@@ -893,6 +1254,14 @@ bookingRoutes.patch('/:id', requireAdmin, async (c) => {
 
     if (hotelConfirmationNo && hotelConfirmationNo.length > 100) {
       return c.json({ error: 'Hotel confirmation number must be 100 characters or less' }, 400);
+    }
+
+    if (source !== undefined && source !== null && typeof source !== 'string') {
+      return c.json({ error: 'Source must be a string' }, 400);
+    }
+
+    if (source && source.length > 255) {
+      return c.json({ error: 'Source must be 255 characters or less' }, 400);
     }
 
     // Check if booking exists
@@ -921,6 +1290,10 @@ bookingRoutes.patch('/:id', requireAdmin, async (c) => {
 
     if (hotelConfirmationNo !== undefined) {
       updateData.hotelConfirmationNo = hotelConfirmationNo;
+    }
+
+    if (source !== undefined) {
+      updateData.source = source ? source.trim() : null;
     }
 
     const [updatedBooking] = await db
@@ -1350,8 +1723,24 @@ bookingRoutes.post('/:id/pay', requireAdmin, async (c) => {
         .where(eq(bookings.id, bookingId))
         .limit(1);
 
-      return { booking: result[0]!, receipt: generatedReceipt };
+      return { booking: result[0]!, receipt: generatedReceipt, paidThisTxn, currentTerminLabel };
     });
+
+    // Optional client notification (non-blocking)
+    const payChannels: ('email' | 'whatsapp')[] = [];
+    if (body?.sendEmail) payChannels.push('email');
+    if (body?.sendWhatsApp) payChannels.push('whatsapp');
+
+    if (payChannels.length > 0) {
+      notificationService.sendPaymentConfirmation({
+        bookingId,
+        amount: updated.paidThisTxn,
+        method,
+        terminLabel: updated.currentTerminLabel,
+        remainingBalance: (updated.booking.meta as Record<string, any>)?.remainingBalance,
+        channels: payChannels,
+      }).catch((err) => console.error('[NotificationService] Error in payment confirmation for booking:', err));
+    }
 
     return c.json({
       success: true,

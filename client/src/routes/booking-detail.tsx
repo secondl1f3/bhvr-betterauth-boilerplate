@@ -39,7 +39,8 @@ import {
   Wallet,
   Banknote,
   Download,
-  ExternalLink
+  ExternalLink,
+  MessageCircle
 } from "lucide-react"
 import { SARCurrency } from "@/components/ui/sar-currency"
 import { authService } from "@/lib/auth"
@@ -51,6 +52,8 @@ import { useBooking, useGenerateInvoice, useGenerateVoucher, useRegenerateVouche
 import { useReceiptsByBooking, useGenerateReceipt } from "@/lib/queries/receipts"
 import { useCheckInvoiceExists } from "@/lib/queries/invoices"
 import { useCheckVoucherExists } from "@/lib/queries/vouchers"
+import { BookingNotificationCard } from "@/components/bookings/BookingNotificationCard"
+import { SendEmailModal } from "@/components/modals/SendEmailModal"
 
 function parseBookingPayments(meta: unknown) {
   if (!meta || typeof meta !== "object") return []
@@ -142,7 +145,9 @@ function BookingDetailPage() {
     method: "bank_transfer" as "bank_transfer" | "deposit" | "cash",
     amount: "",
     referenceNumber: "",
-    description: ""
+    description: "",
+    sendEmail: false,
+    sendWhatsApp: false,
   })
 
   // PDF Preview State (for instant view modal)
@@ -203,7 +208,9 @@ function BookingDetailPage() {
       method: "bank_transfer",
       amount: remaining > 0 ? remaining.toString() : "",
       referenceNumber: "",
-      description: paid === 0 ? "Pembayaran Uang Muka (DP)" : `Pembayaran Termin ke-${payments.length + 1}`
+      description: paid === 0 ? "Pembayaran Uang Muka (DP)" : `Pembayaran Termin ke-${payments.length + 1}`,
+      sendEmail: false,
+      sendWhatsApp: false,
     })
     setIsPayModalOpen(true)
   }
@@ -222,7 +229,9 @@ function BookingDetailPage() {
         method: payForm.method,
         amount: amountNum,
         referenceNumber: payForm.referenceNumber.trim() || undefined,
-        description: payForm.description.trim() || undefined
+        description: payForm.description.trim() || undefined,
+        sendEmail: payForm.sendEmail,
+        sendWhatsApp: payForm.sendWhatsApp,
       })
       queryClient.invalidateQueries({ queryKey: ['bookings'] })
       queryClient.invalidateQueries({ queryKey: ['receipts'] })
@@ -249,11 +258,13 @@ function BookingDetailPage() {
     setIsDueDateModalOpen(true)
   }
 
-  const handleDueDateSubmit = async (dueDate: string) => {
+  const handleDueDateSubmit = async (dueDate: string, options?: { sendEmail?: boolean; sendWhatsApp?: boolean }) => {
     try {
       await generateInvoiceMutation.mutateAsync({
         bookingId: id,
-        dueDate
+        dueDate,
+        sendEmail: options?.sendEmail,
+        sendWhatsApp: options?.sendWhatsApp,
       })
 
       const message = existingInvoice
@@ -271,6 +282,41 @@ function BookingDetailPage() {
     }
   }
 
+  const [sendingEmailType, setSendingEmailType] = useState<'invoice' | 'voucher' | null>(null)
+  const [emailModalType, setEmailModalType] = useState<'invoice' | 'voucher' | null>(null)
+
+  const handleConfirmSendBookingEmail = async ({ email, updateClientEmail }: { email: string; updateClientEmail: boolean }) => {
+    if (!emailModalType) return
+    setSendingEmailType(emailModalType)
+    try {
+      const { apiClient } = await import("@/lib/api")
+      if (emailModalType === 'invoice' && existingInvoice) {
+        const res = await apiClient.post<{ success: boolean; message?: string }>(
+          `/api/invoices/${existingInvoice.id}/send-email`,
+          { invoiceNumber: existingInvoice.number, email, updateClientEmail }
+        )
+        toast.success(res.message || `Email invoice berhasil dikirim ke ${email}`)
+        setEmailModalType(null)
+      } else if (emailModalType === 'voucher' && booking && existingVoucher) {
+        const res = await apiClient.post<{ success: boolean; data?: { results?: Array<{ channel: string; status: string; recipient?: string; errorMessage?: string }> } }>(
+          `/api/vouchers/${booking.id}/send`,
+          { channels: ['email'], forceResend: true, email, updateClientEmail }
+        )
+        const emailRes = res.data?.results?.find((r) => r.channel === 'email')
+        if (emailRes?.status === 'sent') {
+          toast.success(`Email voucher berhasil dikirim ke ${emailRes.recipient || email}`)
+          setEmailModalType(null)
+        } else {
+          toast.error(emailRes?.errorMessage || "Gagal mengirim email voucher")
+        }
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal mengirim email")
+    } finally {
+      setSendingEmailType(null)
+    }
+  }
+
   const handleGenerateVoucher = async () => {
     if (!booking || !id) {
       toast.warning("Booking data tidak tersedia")
@@ -280,17 +326,31 @@ function BookingDetailPage() {
     try {
       const guestForVoucher = booking.guestName || (booking.meta as any)?.guestName || booking.clientName || 'Guest'
       if (existingVoucher) {
-        await regenerateVoucherMutation.mutateAsync({
+        const res: any = await regenerateVoucherMutation.mutateAsync({
           bookingId: id.toString(),
           guestName: guestForVoucher
         })
-        toast.success("Voucher berhasil digenerate ulang dan diunduh!")
+        const emailStatus = res?.emailNotification
+        if (emailStatus?.status === 'sent') {
+          toast.success(`Voucher digenerate ulang, diunduh, dan dikirim ke email ${emailStatus.recipient}`)
+        } else if (emailStatus?.status === 'failed') {
+          toast.warning(`Voucher digenerate ulang dan diunduh, namun email gagal dikirim: ${emailStatus.errorMessage || 'periksa email tamu'}`)
+        } else {
+          toast.success("Voucher berhasil digenerate ulang dan diunduh!")
+        }
       } else {
-        await generateVoucherMutation.mutateAsync({
+        const res: any = await generateVoucherMutation.mutateAsync({
           bookingId: id.toString(),
           guestName: guestForVoucher
         })
-        toast.success("Voucher berhasil digenerate dan diunduh!")
+        const emailStatus = res?.emailNotification
+        if (emailStatus?.status === 'sent') {
+          toast.success(`Voucher berhasil digenerate, diunduh, dan dikirim ke email ${emailStatus.recipient}`)
+        } else if (emailStatus?.status === 'failed') {
+          toast.warning(`Voucher berhasil digenerate dan diunduh, namun email gagal dikirim: ${emailStatus.errorMessage || 'periksa email tamu'}`)
+        } else {
+          toast.success("Voucher berhasil digenerate dan diunduh!")
+        }
       }
     } catch (error) {
       console.error("Failed to generate voucher:", error)
@@ -316,6 +376,7 @@ function BookingDetailPage() {
     paymentStatus?: "unpaid" | "partial" | "paid" | "overdue"
     bookingStatus?: "pending" | "confirmed" | "cancelled"
     hotelConfirmationNo?: string
+    source?: string
   }) => {
     try {
       await updateBookingStatusMutation.mutateAsync({
@@ -523,7 +584,7 @@ function BookingDetailPage() {
               </CardHeader>
               <CardContent className="p-4 md:p-6 space-y-6">
                 {/* Visual duration metadata */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pb-6 border-b border-gray-100">
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-6 pb-6 border-b border-gray-100">
                   <div className="space-y-1">
                     <label className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider">Lodging Hotel</label>
                     <p className="text-sm font-bold text-[#111111] flex items-center gap-1.5">
@@ -538,6 +599,18 @@ function BookingDetailPage() {
                   <div className="space-y-1">
                     <label className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider">Catering / Meal Plan</label>
                     <p className="text-sm font-bold text-[#111111]">{booking.mealPlan}</p>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider">Sumber Pemesanan (Source)</label>
+                    <p className="text-sm font-semibold text-[#111111]">
+                      {booking.source ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-zinc-100 text-zinc-800 border border-zinc-200">
+                          {booking.source}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-gray-400 italic font-normal">Belum diisi</span>
+                      )}
+                    </p>
                   </div>
                 </div>
 
@@ -700,6 +773,14 @@ function BookingDetailPage() {
                     </p>
                   </div>
                 )}
+                {booking.source && (
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider">Sumber Pemesanan (Source)</label>
+                    <p className="mt-1 text-xs font-semibold text-[#111111] bg-gray-50 border border-[#e5e7eb] px-3 py-2 rounded-lg text-center">
+                      {booking.source}
+                    </p>
+                  </div>
+                )}
               </CardContent>
             </Card>
 
@@ -737,6 +818,19 @@ function BookingDetailPage() {
                     )}
                   </Button>
 
+                  {existingInvoice && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="w-full text-xs h-9 border-zinc-300 hover:bg-zinc-100 text-zinc-900 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                      onClick={() => setEmailModalType('invoice')}
+                      disabled={sendingEmailType !== null}
+                    >
+                      <Mail className="h-3.5 w-3.5 text-zinc-700" />
+                      Kirim Email Invoice
+                    </Button>
+                  )}
+
                   <Button
                     variant="outline"
                     className="w-full text-xs h-9 border-[#e5e7eb] hover:bg-gray-50 text-gray-600 font-semibold flex items-center justify-center gap-1"
@@ -755,6 +849,19 @@ function BookingDetailPage() {
                     )}
                   </Button>
 
+                  {existingVoucher && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="w-full text-xs h-9 border-zinc-300 hover:bg-zinc-100 text-zinc-900 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                      onClick={() => setEmailModalType('voucher')}
+                      disabled={sendingEmailType !== null}
+                    >
+                      <Mail className="h-3.5 w-3.5 text-zinc-700" />
+                      Kirim Email Voucher
+                    </Button>
+                  )}
+
                   <Button
                     variant="outline"
                     className="w-full text-xs h-9 border-[#e5e7eb] hover:bg-gray-50 text-gray-600 font-semibold flex items-center justify-center gap-1"
@@ -771,6 +878,18 @@ function BookingDetailPage() {
                 </div>
               </CardContent>
             </Card>
+
+            {/* Client Notifications Card (Email & WhatsApp) */}
+            <BookingNotificationCard
+              bookingId={booking.id}
+              bookingCode={booking.code}
+              clientName={booking.clientName || ''}
+              clientEmail={booking.clientEmail || ''}
+              clientPhone={booking.clientPhone || ''}
+              hasVoucher={Boolean(existingVoucher)}
+              voucherNumber={existingVoucher?.number}
+              paymentStatus={booking.paymentStatus}
+            />
 
             {/* Timestamps Card */}
             <Card className="border border-[#e5e7eb] rounded-xl shadow-[0_1px_2px_rgba(0,0,0,0.04)] bg-white overflow-hidden">
@@ -1334,6 +1453,39 @@ function BookingDetailPage() {
                 className="h-9 border-[#e5e7eb] rounded-md text-xs font-medium focus-visible:ring-[#111111] shadow-none"
               />
             </div>
+
+            {/* Notification delivery checkboxes */}
+            <div className="bg-zinc-50 border border-zinc-200/80 rounded-lg p-3 space-y-2">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block">
+                Kirim Konfirmasi Pembayaran (Opsional)
+              </label>
+              <div className="space-y-1.5">
+                <label className="flex items-center space-x-2.5 cursor-pointer text-xs font-medium text-zinc-700 hover:text-zinc-950">
+                  <input
+                    type="checkbox"
+                    checked={payForm.sendEmail}
+                    onChange={(e) => setPayForm({ ...payForm, sendEmail: e.target.checked })}
+                    className="h-4 w-4 rounded border-gray-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                  />
+                  <span className="flex items-center gap-1.5">
+                    <Mail className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>Kirim konfirmasi via <strong>Email</strong></span>
+                  </span>
+                </label>
+                <label className="flex items-center space-x-2.5 cursor-pointer text-xs font-medium text-zinc-700 hover:text-zinc-950">
+                  <input
+                    type="checkbox"
+                    checked={payForm.sendWhatsApp}
+                    onChange={(e) => setPayForm({ ...payForm, sendWhatsApp: e.target.checked })}
+                    className="h-4 w-4 rounded border-gray-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                  />
+                  <span className="flex items-center gap-1.5">
+                    <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>Kirim konfirmasi via <strong>WhatsApp</strong></span>
+                  </span>
+                </label>
+              </div>
+            </div>
           </div>
 
           <div className="flex justify-end space-x-2 pt-3 border-t border-zinc-200">
@@ -1366,6 +1518,25 @@ function BookingDetailPage() {
           </div>
         </div>
       </Modal>
+
+      <SendEmailModal
+        isOpen={emailModalType !== null}
+        onClose={() => setEmailModalType(null)}
+        title={emailModalType === 'voucher' ? 'Kirim Email Voucher Hotel' : 'Kirim Email Invoice'}
+        documentLabel={
+          emailModalType === 'voucher'
+            ? (existingVoucher?.number || booking.code)
+            : (existingInvoice?.number || booking.code)
+        }
+        recipientName={booking.clientName || (booking.meta as any)?.guestName || ''}
+        defaultEmail={
+          emailModalType === 'voucher'
+            ? ((booking.meta as any)?.guestEmail || booking.clientEmail || '')
+            : (booking.clientEmail || (booking.meta as any)?.guestEmail || '')
+        }
+        isSending={sendingEmailType !== null}
+        onConfirm={handleConfirmSendBookingEmail}
+      />
     </PageLayout>
   )
 }

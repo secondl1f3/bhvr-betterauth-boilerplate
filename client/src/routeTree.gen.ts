@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as VouchersRouteImport } from './routes/vouchers'
+import { Route as UpcomingArrivalsRouteImport } from './routes/upcoming-arrivals'
 import { Route as TransportationBookingsRouteImport } from './routes/transportation-bookings'
 import { Route as StoreRouteImport } from './routes/store'
 import { Route as ServiceOrdersRouteImport } from './routes/service-orders'
@@ -25,8 +26,10 @@ import { Route as MasterHotelsRouteImport } from './routes/master-hotels'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as LeadsRouteImport } from './routes/leads'
 import { Route as InvoicesRouteImport } from './routes/invoices'
+import { Route as InvoiceTermsSettingsRouteImport } from './routes/invoice-terms-settings'
 import { Route as InvoiceDetailRouteImport } from './routes/invoice-detail'
 import { Route as ForgotPasswordRouteImport } from './routes/forgot-password'
+import { Route as ExchangeRatesRouteImport } from './routes/exchange-rates'
 import { Route as DashboardRouteImport } from './routes/dashboard'
 import { Route as CustomLaRequestsRouteImport } from './routes/custom-la-requests'
 import { Route as CreateTransportationBookingRouteImport } from './routes/create-transportation-booking'
@@ -97,6 +100,11 @@ import { Route as AgentRequestRequestIdRouteImport } from './routes/agent/reques
 const VouchersRoute = VouchersRouteImport.update({
   id: '/vouchers',
   path: '/vouchers',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UpcomingArrivalsRoute = UpcomingArrivalsRouteImport.update({
+  id: '/upcoming-arrivals',
+  path: '/upcoming-arrivals',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TransportationBookingsRoute = TransportationBookingsRouteImport.update({
@@ -174,6 +182,11 @@ const InvoicesRoute = InvoicesRouteImport.update({
   path: '/invoices',
   getParentRoute: () => rootRouteImport,
 } as any)
+const InvoiceTermsSettingsRoute = InvoiceTermsSettingsRouteImport.update({
+  id: '/invoice-terms-settings',
+  path: '/invoice-terms-settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InvoiceDetailRoute = InvoiceDetailRouteImport.update({
   id: '/invoice-detail',
   path: '/invoice-detail',
@@ -182,6 +195,11 @@ const InvoiceDetailRoute = InvoiceDetailRouteImport.update({
 const ForgotPasswordRoute = ForgotPasswordRouteImport.update({
   id: '/forgot-password',
   path: '/forgot-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ExchangeRatesRoute = ExchangeRatesRouteImport.update({
+  id: '/exchange-rates',
+  path: '/exchange-rates',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardRoute = DashboardRouteImport.update({
@@ -553,8 +571,10 @@ export interface FileRoutesByFullPath {
   '/create-transportation-booking': typeof CreateTransportationBookingRoute
   '/custom-la-requests': typeof CustomLaRequestsRoute
   '/dashboard': typeof DashboardRouteWithChildren
+  '/exchange-rates': typeof ExchangeRatesRoute
   '/forgot-password': typeof ForgotPasswordRoute
   '/invoice-detail': typeof InvoiceDetailRoute
+  '/invoice-terms-settings': typeof InvoiceTermsSettingsRoute
   '/invoices': typeof InvoicesRoute
   '/leads': typeof LeadsRoute
   '/login': typeof LoginRoute
@@ -570,6 +590,7 @@ export interface FileRoutesByFullPath {
   '/service-orders': typeof ServiceOrdersRouteWithChildren
   '/store': typeof StoreRouteWithChildren
   '/transportation-bookings': typeof TransportationBookingsRoute
+  '/upcoming-arrivals': typeof UpcomingArrivalsRoute
   '/vouchers': typeof VouchersRouteWithChildren
   '/custom-la-quotation': typeof CustomLaQuotationRoute
   '/agent-request-admin-detail/$id': typeof AgentRequestAdminDetailIdRoute
@@ -638,8 +659,10 @@ export interface FileRoutesByTo {
   '/create-transportation-booking': typeof CreateTransportationBookingRoute
   '/custom-la-requests': typeof CustomLaRequestsRoute
   '/dashboard': typeof DashboardRouteWithChildren
+  '/exchange-rates': typeof ExchangeRatesRoute
   '/forgot-password': typeof ForgotPasswordRoute
   '/invoice-detail': typeof InvoiceDetailRoute
+  '/invoice-terms-settings': typeof InvoiceTermsSettingsRoute
   '/invoices': typeof InvoicesRoute
   '/leads': typeof LeadsRoute
   '/login': typeof LoginRoute
@@ -654,6 +677,7 @@ export interface FileRoutesByTo {
   '/reset-password': typeof ResetPasswordRoute
   '/service-orders': typeof ServiceOrdersRouteWithChildren
   '/transportation-bookings': typeof TransportationBookingsRoute
+  '/upcoming-arrivals': typeof UpcomingArrivalsRoute
   '/custom-la-quotation': typeof CustomLaQuotationRoute
   '/agent-request-admin-detail/$id': typeof AgentRequestAdminDetailIdRoute
   '/agent/create-request': typeof AgentCreateRequestRoute
@@ -723,8 +747,10 @@ export interface FileRoutesById {
   '/create-transportation-booking': typeof CreateTransportationBookingRoute
   '/custom-la-requests': typeof CustomLaRequestsRoute
   '/dashboard': typeof DashboardRouteWithChildren
+  '/exchange-rates': typeof ExchangeRatesRoute
   '/forgot-password': typeof ForgotPasswordRoute
   '/invoice-detail': typeof InvoiceDetailRoute
+  '/invoice-terms-settings': typeof InvoiceTermsSettingsRoute
   '/invoices': typeof InvoicesRoute
   '/leads': typeof LeadsRoute
   '/login': typeof LoginRoute
@@ -740,6 +766,7 @@ export interface FileRoutesById {
   '/service-orders': typeof ServiceOrdersRouteWithChildren
   '/store': typeof StoreRouteWithChildren
   '/transportation-bookings': typeof TransportationBookingsRoute
+  '/upcoming-arrivals': typeof UpcomingArrivalsRoute
   '/vouchers': typeof VouchersRouteWithChildren
   '/custom-la-quotation/': typeof CustomLaQuotationRoute
   '/agent-request-admin-detail/$id': typeof AgentRequestAdminDetailIdRoute
@@ -811,8 +838,10 @@ export interface FileRouteTypes {
     | '/create-transportation-booking'
     | '/custom-la-requests'
     | '/dashboard'
+    | '/exchange-rates'
     | '/forgot-password'
     | '/invoice-detail'
+    | '/invoice-terms-settings'
     | '/invoices'
     | '/leads'
     | '/login'
@@ -828,6 +857,7 @@ export interface FileRouteTypes {
     | '/service-orders'
     | '/store'
     | '/transportation-bookings'
+    | '/upcoming-arrivals'
     | '/vouchers'
     | '/custom-la-quotation'
     | '/agent-request-admin-detail/$id'
@@ -896,8 +926,10 @@ export interface FileRouteTypes {
     | '/create-transportation-booking'
     | '/custom-la-requests'
     | '/dashboard'
+    | '/exchange-rates'
     | '/forgot-password'
     | '/invoice-detail'
+    | '/invoice-terms-settings'
     | '/invoices'
     | '/leads'
     | '/login'
@@ -912,6 +944,7 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/service-orders'
     | '/transportation-bookings'
+    | '/upcoming-arrivals'
     | '/custom-la-quotation'
     | '/agent-request-admin-detail/$id'
     | '/agent/create-request'
@@ -980,8 +1013,10 @@ export interface FileRouteTypes {
     | '/create-transportation-booking'
     | '/custom-la-requests'
     | '/dashboard'
+    | '/exchange-rates'
     | '/forgot-password'
     | '/invoice-detail'
+    | '/invoice-terms-settings'
     | '/invoices'
     | '/leads'
     | '/login'
@@ -997,6 +1032,7 @@ export interface FileRouteTypes {
     | '/service-orders'
     | '/store'
     | '/transportation-bookings'
+    | '/upcoming-arrivals'
     | '/vouchers'
     | '/custom-la-quotation/'
     | '/agent-request-admin-detail/$id'
@@ -1067,8 +1103,10 @@ export interface RootRouteChildren {
   CreateTransportationBookingRoute: typeof CreateTransportationBookingRoute
   CustomLaRequestsRoute: typeof CustomLaRequestsRoute
   DashboardRoute: typeof DashboardRouteWithChildren
+  ExchangeRatesRoute: typeof ExchangeRatesRoute
   ForgotPasswordRoute: typeof ForgotPasswordRoute
   InvoiceDetailRoute: typeof InvoiceDetailRoute
+  InvoiceTermsSettingsRoute: typeof InvoiceTermsSettingsRoute
   InvoicesRoute: typeof InvoicesRoute
   LeadsRoute: typeof LeadsRoute
   LoginRoute: typeof LoginRoute
@@ -1084,6 +1122,7 @@ export interface RootRouteChildren {
   ServiceOrdersRoute: typeof ServiceOrdersRouteWithChildren
   StoreRoute: typeof StoreRouteWithChildren
   TransportationBookingsRoute: typeof TransportationBookingsRoute
+  UpcomingArrivalsRoute: typeof UpcomingArrivalsRoute
   VouchersRoute: typeof VouchersRouteWithChildren
   CustomLaQuotationRoute: typeof CustomLaQuotationRoute
   AgentRequestAdminDetailIdRoute: typeof AgentRequestAdminDetailIdRoute
@@ -1114,6 +1153,13 @@ declare module '@tanstack/react-router' {
       path: '/vouchers'
       fullPath: '/vouchers'
       preLoaderRoute: typeof VouchersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/upcoming-arrivals': {
+      id: '/upcoming-arrivals'
+      path: '/upcoming-arrivals'
+      fullPath: '/upcoming-arrivals'
+      preLoaderRoute: typeof UpcomingArrivalsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/transportation-bookings': {
@@ -1221,6 +1267,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof InvoicesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/invoice-terms-settings': {
+      id: '/invoice-terms-settings'
+      path: '/invoice-terms-settings'
+      fullPath: '/invoice-terms-settings'
+      preLoaderRoute: typeof InvoiceTermsSettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/invoice-detail': {
       id: '/invoice-detail'
       path: '/invoice-detail'
@@ -1233,6 +1286,13 @@ declare module '@tanstack/react-router' {
       path: '/forgot-password'
       fullPath: '/forgot-password'
       preLoaderRoute: typeof ForgotPasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/exchange-rates': {
+      id: '/exchange-rates'
+      path: '/exchange-rates'
+      fullPath: '/exchange-rates'
+      preLoaderRoute: typeof ExchangeRatesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard': {
@@ -1843,8 +1903,10 @@ const rootRouteChildren: RootRouteChildren = {
   CreateTransportationBookingRoute: CreateTransportationBookingRoute,
   CustomLaRequestsRoute: CustomLaRequestsRoute,
   DashboardRoute: DashboardRouteWithChildren,
+  ExchangeRatesRoute: ExchangeRatesRoute,
   ForgotPasswordRoute: ForgotPasswordRoute,
   InvoiceDetailRoute: InvoiceDetailRoute,
+  InvoiceTermsSettingsRoute: InvoiceTermsSettingsRoute,
   InvoicesRoute: InvoicesRoute,
   LeadsRoute: LeadsRoute,
   LoginRoute: LoginRoute,
@@ -1860,6 +1922,7 @@ const rootRouteChildren: RootRouteChildren = {
   ServiceOrdersRoute: ServiceOrdersRouteWithChildren,
   StoreRoute: StoreRouteWithChildren,
   TransportationBookingsRoute: TransportationBookingsRoute,
+  UpcomingArrivalsRoute: UpcomingArrivalsRoute,
   VouchersRoute: VouchersRouteWithChildren,
   CustomLaQuotationRoute: CustomLaQuotationRoute,
   AgentRequestAdminDetailIdRoute: AgentRequestAdminDetailIdRoute,

@@ -1,12 +1,15 @@
 import { Hono } from 'hono';
-import { eq, desc, sql } from 'drizzle-orm';
+import { eq, desc, asc, sql } from 'drizzle-orm';
 import { db } from '../db';
-import { invoices, bookings, clients, bookingItems, bookingItemPricingPeriods, clientDeposits, depositTransactions, bookingServiceItems, invoicePayments, transportationInvoices, transportationBookings, serviceOrderInvoices, serviceOrders, customLaInvoices, customLaRequests, muthowifInvoices, muthowifBookings, manualInvoices, agentRequestInvoices, agentRequests, user } from '../db/schema';
+import { invoices, bookings, clients, bookingItems, bookingItemPricingPeriods, clientDeposits, depositTransactions, bookingServiceItems, invoicePayments, transportationInvoices, transportationBookings, transportationRoutes, serviceOrderInvoices, serviceOrders, customLaInvoices, customLaRequests, muthowifInvoices, muthowifBookings, manualInvoices, manualInvoicePayments, manualInvoiceReceipts, agentRequestInvoices, agentRequests, user } from '../db/schema';
 import { requireAdminOrFinance } from '../middleware/auth';
-import { generateInvoiceNumber, generateInvoicePDF, generateManualInvoicePDF, uploadToMinio, checkFileExistsInMinio, deleteFromMinio } from '../utils/pdf';
+import { allocateMergedInvoicePayment, reverseMergedInvoicePayment, type PaymentAllocation } from '../services/MergedInvoicePaymentSync';
+import { generateInvoiceNumber, generateInvoicePDF, generateManualInvoicePDF, generateManualInvoiceReceiptPDF, uploadToMinio, checkFileExistsInMinio, deleteFromMinio } from '../utils/pdf';
 import { TemplateHelpers } from '../utils/template';
-import type { NewInvoice, NewDepositTransaction, NewInvoicePayment } from '../db/schema';
+import type { NewInvoice, NewDepositTransaction, NewInvoicePayment, NewManualInvoicePayment, NewManualInvoiceReceipt } from '../db/schema';
 import { ReceiptService } from '../services/ReceiptService';
+import { getCurrentSarToIdrRate } from '../services/ExchangeRateService';
+import { notificationService } from '../services/NotificationService';
 
 const invoiceRoutes = new Hono();
 const receiptService = new ReceiptService();
@@ -176,6 +179,22 @@ invoiceRoutes.get('/booking/:bookingId', requireAdminOrFinance, async (c) => {
     const issueDate = new Date();
     const dueDate = customDueDate; // Use the provided due date
 
+    // Snapshot exchange rate at invoice creation time
+    let exchangeRateSnapshot: { rate: number; source: string; rateType: string; sourceUpdatedAt: string | null; convertedAmountIdr: number } | null = null;
+    try {
+      const rateData = await getCurrentSarToIdrRate();
+      const sarAmount = (Number(bookingData.totalAmount) || 0) + extraTotal;
+      exchangeRateSnapshot = {
+        rate: rateData.rate,
+        source: rateData.source,
+        rateType: rateData.rateType,
+        sourceUpdatedAt: rateData.sourceUpdatedAt,
+        convertedAmountIdr: Math.round(sarAmount * rateData.rate),
+      };
+    } catch (err) {
+      console.warn('[Invoice] Could not snapshot exchange rate:', err instanceof Error ? err.message : err);
+    }
+
     // Save invoice to database FIRST with null pdfUrl
     const newInvoice: NewInvoice = {
       number: invoiceNumber,
@@ -186,6 +205,12 @@ invoiceRoutes.get('/booking/:bookingId', requireAdminOrFinance, async (c) => {
       dueDate: dueDate,
       status: 'draft',
       pdfUrl: null,
+      // Exchange rate snapshot (frozen)
+      exchangeRate: exchangeRateSnapshot ? String(exchangeRateSnapshot.rate) : null,
+      exchangeRateSource: exchangeRateSnapshot?.source || null,
+      exchangeRateType: exchangeRateSnapshot?.rateType || null,
+      exchangeRateSourceUpdatedAt: exchangeRateSnapshot?.sourceUpdatedAt ? new Date(exchangeRateSnapshot.sourceUpdatedAt) : null,
+      convertedAmountIdr: exchangeRateSnapshot ? String(exchangeRateSnapshot.convertedAmountIdr) : null,
     };
 
     const [insertedInvoice] = await db
@@ -256,6 +281,29 @@ invoiceRoutes.get('/booking/:bookingId', requireAdminOrFinance, async (c) => {
     } catch (pdfError) {
       console.error('Failed to generate/upload PDF, but invoice was created in DB:', pdfError);
       // We don't fail the request, we just return the invoice with pdfUrl: null
+    }
+
+    // Optional client invoice notification
+    const sendEmailQuery = c.req.query('sendEmail') === 'true';
+    const sendWhatsAppQuery = c.req.query('sendWhatsApp') === 'true';
+    const invoiceChannels: ('email' | 'whatsapp')[] = [];
+    if (sendEmailQuery) invoiceChannels.push('email');
+    if (sendWhatsAppQuery) invoiceChannels.push('whatsapp');
+
+    if (invoiceChannels.length > 0) {
+      notificationService.sendInvoice({
+        bookingId: bookingData.id,
+        clientId: bookingData.clientId || undefined,
+        invoiceNumber,
+        recipientName: bookingData.clientName || 'Pelanggan Musafirin',
+        recipientEmail: bookingData.clientEmail || undefined,
+        recipientPhone: bookingData.clientPhone || undefined,
+        totalAmount: (Number(bookingData.totalAmount) || 0) + extraTotal,
+        currency: 'SAR',
+        dueDate: customDueDate,
+        issueDate: new Date(),
+        channels: invoiceChannels,
+      }).catch((err) => console.error('[NotificationService] Error sending invoice notification:', err));
     }
 
     return c.json({
@@ -569,6 +617,1137 @@ invoiceRoutes.get('/', requireAdminOrFinance, async (c) => {
   }
 });
 
+export interface ManualInvoicePaymentTerm {
+  termNumber: number;
+  label: string;
+  percentage: number;
+  amount: number;
+  dueDate?: string;
+  notes?: string;
+  idrAmount?: number;
+  exchangeRate?: number;
+}
+
+export function normalizePaymentTerms(
+  rawTerms: any,
+  totalAmount: number,
+  issueDate: Date,
+  dueDate: Date
+): ManualInvoicePaymentTerm[] | null {
+  if (!Array.isArray(rawTerms) || rawTerms.length === 0) {
+    return null;
+  }
+
+  return rawTerms.map((t: any, idx: number) => {
+    const termNumber = parseInt(t.termNumber) || idx + 1;
+    const percentage = Math.max(0, parseFloat(t.percentage) || 0);
+    const rawAmt = parseFloat(t.amount);
+    const amount = !isNaN(rawAmt) && rawAmt > 0
+      ? Math.round(rawAmt * 100) / 100
+      : Math.round((percentage / 100) * totalAmount * 100) / 100;
+    const label = (t.label || '').trim() || (idx === 0 ? 'Termin #1 (Uang Muka / DP)' : (idx === rawTerms.length - 1 ? `Termin #${termNumber} (Pelunasan)` : `Termin #${termNumber}`));
+    const termDueDate = t.dueDate ? (new Date(t.dueDate).toISOString().split('T')[0] || '') : (dueDate.toISOString().split('T')[0] || '');
+    const rawIdr = parseFloat(t.idrAmount);
+    const idrAmount = !isNaN(rawIdr) && rawIdr > 0 ? Math.round(rawIdr) : undefined;
+    const rawRate = parseFloat(t.exchangeRate);
+    const exchangeRate = !isNaN(rawRate) && rawRate > 0 ? Math.round(rawRate * 100) / 100 : undefined;
+    return {
+      termNumber,
+      label,
+      percentage: percentage || (totalAmount > 0 ? Math.round((amount / totalAmount) * 1000) / 10 : 0),
+      amount,
+      dueDate: termDueDate,
+      notes: (t.notes || '').trim() || undefined,
+      idrAmount,
+      exchangeRate,
+    };
+  });
+}
+
+// ==============================
+// MERGE INVOICE ENDPOINTS
+// ==============================
+
+type InvoiceSourceType = 'hotel' | 'transportation' | 'service_order' | 'custom_la' | 'muthowif' | 'agent_request' | 'manual';
+
+interface MergeInvoiceSource {
+  id?: number;
+  type?: InvoiceSourceType;
+  number?: string;
+  description?: string;
+  quantity?: number;
+}
+
+// Helper: fetch invoice detail by type
+async function fetchInvoiceByTypeAndId(source: MergeInvoiceSource) {
+  const type = source.type || (source.number ? detectInvoiceType(source.number) : 'hotel');
+  switch (type) {
+    case 'hotel': {
+      const condition = source.number ? eq(invoices.number, source.number) : (source.id ? eq(invoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: invoices.id,
+          number: invoices.number,
+          bookingId: invoices.bookingId,
+          amount: invoices.amount,
+          currency: invoices.currency,
+          issueDate: invoices.issueDate,
+          dueDate: invoices.dueDate,
+          status: invoices.status,
+          bookingCode: bookings.code,
+          clientName: clients.name,
+          clientEmail: clients.email,
+          hotelName: bookings.hotelName,
+          city: bookings.city,
+          quantity: sql<number>`COALESCE((SELECT SUM(bi.room_count) FROM booking_items bi WHERE bi.booking_id = ${invoices.bookingId}), 1)::integer`,
+        })
+        .from(invoices)
+        .leftJoin(bookings, eq(invoices.bookingId, bookings.id))
+        .leftJoin(clients, eq(bookings.clientId, clients.id))
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'hotel' as const } : null;
+    }
+    case 'transportation': {
+      const condition = source.number ? eq(transportationInvoices.number, source.number) : (source.id ? eq(transportationInvoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: transportationInvoices.id,
+          number: transportationInvoices.number,
+          bookingId: transportationInvoices.transportationBookingId,
+          amount: transportationInvoices.amount,
+          currency: transportationInvoices.currency,
+          issueDate: transportationInvoices.issueDate,
+          dueDate: transportationInvoices.dueDate,
+          status: transportationInvoices.status,
+          bookingCode: transportationBookings.number,
+          clientName: clients.name,
+          clientEmail: clients.email,
+          hotelName: transportationBookings.customerName,
+          city: transportationBookings.status,
+          quantity: sql<number>`1::integer`,
+        })
+        .from(transportationInvoices)
+        .leftJoin(transportationBookings, eq(transportationInvoices.transportationBookingId, transportationBookings.id))
+        .leftJoin(clients, eq(transportationBookings.clientId, clients.id))
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'transportation' as const } : null;
+    }
+    case 'service_order': {
+      const condition = source.number ? eq(serviceOrderInvoices.number, source.number) : (source.id ? eq(serviceOrderInvoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: serviceOrderInvoices.id,
+          number: serviceOrderInvoices.number,
+          bookingId: serviceOrderInvoices.serviceOrderId,
+          amount: serviceOrderInvoices.amount,
+          currency: serviceOrderInvoices.currency,
+          issueDate: serviceOrderInvoices.issueDate,
+          dueDate: serviceOrderInvoices.dueDate,
+          status: serviceOrderInvoices.status,
+          bookingCode: serviceOrders.number,
+          clientName: clients.name,
+          clientEmail: clients.email,
+          productType: serviceOrders.productType,
+          totalPeople: serviceOrders.totalPeople,
+          servicePackage: serviceOrders.servicePackage,
+          groupLeaderName: serviceOrders.groupLeaderName,
+          hotelName: serviceOrders.productType,
+          city: serviceOrders.status,
+          meta: serviceOrders.meta,
+          quantity: sql<number>`COALESCE(${serviceOrders.totalPeople}, 1)::integer`,
+        })
+        .from(serviceOrderInvoices)
+        .leftJoin(serviceOrders, eq(serviceOrderInvoices.serviceOrderId, serviceOrders.id))
+        .leftJoin(clients, eq(serviceOrders.clientId, clients.id))
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'service_order' as const } : null;
+    }
+    case 'custom_la': {
+      const condition = source.number ? eq(customLaInvoices.number, source.number) : (source.id ? eq(customLaInvoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: customLaInvoices.id,
+          number: customLaInvoices.number,
+          bookingId: customLaInvoices.customLaRequestId,
+          amount: customLaInvoices.amount,
+          currency: customLaInvoices.currency,
+          issueDate: customLaInvoices.issueDate,
+          dueDate: customLaInvoices.dueDate,
+          status: customLaInvoices.status,
+          bookingCode: customLaRequests.number,
+          clientName: clients.name,
+          clientEmail: clients.email,
+          travelName: customLaRequests.travelName,
+          hotelName: customLaRequests.travelName,
+          city: customLaRequests.status,
+          totalPax: customLaRequests.totalPax,
+          quantity: sql<number>`COALESCE(${customLaRequests.totalPax}, 1)::integer`,
+        })
+        .from(customLaInvoices)
+        .leftJoin(customLaRequests, eq(customLaInvoices.customLaRequestId, customLaRequests.id))
+        .leftJoin(clients, eq(customLaRequests.clientId, clients.id))
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'custom_la' as const } : null;
+    }
+    case 'muthowif': {
+      const condition = source.number ? eq(muthowifInvoices.number, source.number) : (source.id ? eq(muthowifInvoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: muthowifInvoices.id,
+          number: muthowifInvoices.number,
+          bookingId: muthowifInvoices.muthowifBookingId,
+          amount: muthowifInvoices.amount,
+          currency: muthowifInvoices.currency,
+          issueDate: muthowifInvoices.issueDate,
+          dueDate: muthowifInvoices.dueDate,
+          status: muthowifInvoices.status,
+          bookingCode: muthowifBookings.number,
+          clientName: clients.name,
+          clientEmail: clients.email,
+          events: sql`${muthowifBookings.events}::text`,
+          hotelName: sql`${muthowifBookings.events}::text`,
+          city: muthowifBookings.status,
+          totalPax: muthowifBookings.totalPax,
+          quantity: sql<number>`COALESCE(${muthowifBookings.totalPax}, 1)::integer`,
+        })
+        .from(muthowifInvoices)
+        .leftJoin(muthowifBookings, eq(muthowifInvoices.muthowifBookingId, muthowifBookings.id))
+        .leftJoin(clients, eq(muthowifBookings.clientId, clients.id))
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'muthowif' as const } : null;
+    }
+    case 'agent_request': {
+      const condition = source.number ? eq(agentRequestInvoices.number, source.number) : (source.id ? eq(agentRequestInvoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: agentRequestInvoices.id,
+          number: agentRequestInvoices.number,
+          bookingId: agentRequestInvoices.agentRequestId,
+          amount: agentRequestInvoices.amount,
+          currency: agentRequestInvoices.currency,
+          issueDate: agentRequestInvoices.issueDate,
+          dueDate: agentRequestInvoices.dueDate,
+          status: agentRequestInvoices.status,
+          bookingCode: agentRequests.requestNumber,
+          clientName: user.name,
+          clientEmail: user.email,
+          title: agentRequests.title,
+          serviceType: agentRequests.serviceType,
+          hotelName: agentRequests.title,
+          city: agentRequests.serviceType,
+          quantity: sql<number>`1::integer`,
+        })
+        .from(agentRequestInvoices)
+        .leftJoin(agentRequests, eq(agentRequestInvoices.agentRequestId, agentRequests.id))
+        .leftJoin(user, eq(agentRequests.agentId, user.id))
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'agent_request' as const } : null;
+    }
+    case 'manual': {
+      const condition = source.number ? eq(manualInvoices.number, source.number) : (source.id ? eq(manualInvoices.id, source.id) : undefined);
+      if (!condition) return null;
+      const rows = await db
+        .select({
+          id: manualInvoices.id,
+          number: manualInvoices.number,
+          bookingId: manualInvoices.id,
+          amount: manualInvoices.amount,
+          currency: manualInvoices.currency,
+          issueDate: manualInvoices.issueDate,
+          dueDate: manualInvoices.dueDate,
+          status: manualInvoices.status,
+          bookingCode: sql`'MANUAL'`,
+          clientName: manualInvoices.clientName,
+          clientEmail: manualInvoices.clientEmail,
+          title: manualInvoices.title,
+          hotelName: sql`COALESCE(${manualInvoices.title}, 'Invoice Manual')`,
+          city: sql`'Manual'`,
+          items: manualInvoices.items,
+        })
+        .from(manualInvoices)
+        .where(condition)
+        .limit(1);
+      return rows[0] ? { ...rows[0], type: 'manual' as const } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+// Helper: build clean, client-friendly item description without invoice number
+function buildMergedItemDescription(invoice: any): string {
+  const type = invoice.type;
+
+  if (type === 'service_order') {
+    const rawType = String(invoice.productType || invoice.hotelName || '').toLowerCase();
+    let name = 'Layanan Service Order';
+    if (rawType === 'visa_siskopatuh') {
+      name = 'Penerbitan Visa Umrah & SISKOPATUH';
+    } else if (rawType.includes('siskopatuh')) {
+      name = 'Layanan SISKOPATUH';
+    } else if (rawType.includes('visa')) {
+      name = 'Penerbitan Visa Umrah';
+    } else if (rawType.includes('hotel')) {
+      name = 'Reservasi Hotel';
+    } else if (rawType.includes('transport')) {
+      name = 'Layanan Transportasi';
+    } else if (rawType.includes('custom_la')) {
+      name = 'Layanan Custom LA';
+    } else if (rawType.includes('muthowif')) {
+      name = 'Layanan Muthowif';
+    } else if (invoice.productType) {
+      name = `Layanan ${String(invoice.productType).replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase())}`;
+    }
+
+    const pkg = invoice.servicePackage ? `Paket ${invoice.servicePackage}` : '';
+    return pkg ? `${name} (${pkg})` : name;
+  }
+
+  if (type === 'hotel') {
+    const hotel = invoice.hotelName && invoice.hotelName !== '-' ? invoice.hotelName : 'Hotel';
+    const city = invoice.city && invoice.city !== '-' ? invoice.city : '';
+    return city ? `Pemesanan Hotel ${hotel} (${city})` : `Pemesanan Hotel ${hotel}`;
+  }
+
+  if (type === 'transportation') {
+    return 'Layanan Transportasi & Operasional';
+  }
+
+  if (type === 'custom_la') {
+    const travel = invoice.travelName || (invoice.hotelName && invoice.hotelName !== '-' ? invoice.hotelName : '');
+    return travel ? `Paket Land Arrangement (LA) — ${travel}` : 'Paket Land Arrangement (LA)';
+  }
+
+  if (type === 'muthowif') {
+    const rawEvent = invoice.events || invoice.hotelName;
+    const cleanEvent = rawEvent && rawEvent !== '-' ? rawEvent.replace(/[{}"[\]]/g, '').trim() : '';
+    return cleanEvent ? `Layanan Muthowif (${cleanEvent})` : 'Layanan Muthowif / Pembimbing Ibadah';
+  }
+
+  if (type === 'agent_request') {
+    const title = invoice.title || invoice.hotelName;
+    if (title && title !== '-' && title !== 'Agent Request') {
+      return title;
+    }
+    const sType = invoice.serviceType || invoice.city;
+    return sType && sType !== '-' ? `Layanan Permintaan Agen (${sType})` : 'Layanan Permintaan Agen';
+  }
+
+  if (type === 'manual') {
+    const title = invoice.title || invoice.hotelName;
+    if (title && title !== '-' && title !== 'Invoice Manual') {
+      return title;
+    }
+    return 'Layanan / Tagihan Tambahan';
+  }
+
+  return invoice.hotelName && invoice.hotelName !== '-' ? invoice.hotelName : 'Layanan Tambahan';
+}
+
+// Helper: extract quantity from invoice
+function extractInvoiceQuantity(invoice: any): number {
+  if (invoice.type === 'transportation') {
+    return 1;
+  }
+  if (invoice.type === 'service_order') {
+    const people = invoice.totalPeople != null ? Number(invoice.totalPeople) : (invoice.quantity != null ? Number(invoice.quantity) : 0);
+    return people > 0 ? people : 1;
+  }
+  if (invoice.type === 'custom_la' || invoice.type === 'muthowif') {
+    const pax = invoice.totalPax != null ? Number(invoice.totalPax) : (invoice.quantity != null ? Number(invoice.quantity) : 0);
+    return pax > 0 ? pax : 1;
+  }
+  if (invoice.type === 'hotel') {
+    const q = invoice.quantity != null ? Number(invoice.quantity) : 0;
+    return q > 0 ? q : 1;
+  }
+  if (invoice.type === 'manual') {
+    if (Array.isArray(invoice.items) && invoice.items.length > 0) {
+      const q = invoice.items.reduce((sum: number, it: any) => sum + (Number(it.quantity) || 1), 0);
+      return q > 0 ? q : 1;
+    }
+  }
+  if (invoice.quantity != null && Number(invoice.quantity) > 0) {
+    return Number(invoice.quantity);
+  }
+  return 1;
+}
+
+// Helper: determine invoice type from invoice number prefix
+function detectInvoiceType(invoiceNumber: string): InvoiceSourceType {
+  if (invoiceNumber.startsWith('TI-')) return 'transportation';
+  if (invoiceNumber.startsWith('SOI-') || invoiceNumber.startsWith('SO-INV-')) return 'service_order';
+  if (invoiceNumber.startsWith('LA-INV-')) return 'custom_la';
+  if (invoiceNumber.startsWith('MBI-')) return 'muthowif';
+  if (invoiceNumber.startsWith('INV-AR-')) return 'agent_request';
+  if (invoiceNumber.startsWith('INV-MAN-') || invoiceNumber.startsWith('INV-MRG-')) return 'manual';
+  return 'hotel';
+}
+
+const VEHICLE_TYPE_LABELS: Record<string, string> = {
+  sedan: 'Sedan',
+  suv: 'SUV',
+  van: 'Van',
+  bus: 'Bus',
+  minibus: 'Minibus',
+  staria: 'Hyundai Staria',
+  hiace: 'Toyota Hiace',
+  gmc: 'GMC Yukon',
+  coaster: 'Coaster',
+};
+
+function formatVehicleTypeLabel(vehicleType?: string | null): string {
+  if (!vehicleType) return '';
+  const key = String(vehicleType).toLowerCase();
+  return VEHICLE_TYPE_LABELS[key] || String(vehicleType).toUpperCase();
+}
+
+function formatTransportRoutePickup(pickupDateTime?: Date | string | null): string {
+  if (!pickupDateTime) return '';
+  const d = new Date(pickupDateTime);
+  if (isNaN(d.getTime())) return '';
+  return (
+    d.toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    }) +
+    ', ' +
+    d.toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+  );
+}
+
+interface MergedLineItemPreview {
+  itemKey: string;
+  routeId?: number;
+  description: string;
+  notes: string;
+  quantity: number;
+  originalAmount: string;
+  convertedAmount: string;
+  unitPrice: string;
+}
+
+async function buildTransportationRouteLineItems(params: {
+  bookingId: number;
+  originalInvoiceAmount: number;
+  convertedInvoiceAmount: number;
+  fromCurrency: string;
+  targetCurrency: string;
+  exchangeRate: number;
+  customDescriptions?: Record<string, string>;
+}): Promise<MergedLineItemPreview[]> {
+  const routes = await db
+    .select()
+    .from(transportationRoutes)
+    .where(eq(transportationRoutes.transportationBookingId, params.bookingId))
+    .orderBy(asc(transportationRoutes.pickupDateTime), asc(transportationRoutes.id));
+
+  if (routes.length === 0) return [];
+
+  const routePrices = routes.map((r) => parseFloat(String(r.price)) || 0);
+  const routesSum = routePrices.reduce((sum, p) => sum + p, 0);
+
+  // Only itemize per route when each route has a positive price matching the invoice total
+  const allPositive = routePrices.every((p) => p > 0);
+  if (!allPositive || Math.abs(routesSum - params.originalInvoiceAmount) > 0.05) {
+    return [];
+  }
+
+  const isIdr = params.targetCurrency === 'IDR';
+  const roundAmt = (val: number) => (isIdr ? Math.round(val) : Math.round(val * 100) / 100);
+  const customMap = params.customDescriptions || {};
+
+  let runningConverted = 0;
+
+  return routes.map((route, idx) => {
+    const origAmt = routePrices[idx] || 0;
+    const isLast = idx === routes.length - 1;
+    const convAmt = isLast
+      ? roundAmt(params.convertedInvoiceAmount - runningConverted)
+      : roundAmt(origAmt * params.exchangeRate);
+    runningConverted = roundAmt(runningConverted + convAmt);
+
+    const vehicleLabel = formatVehicleTypeLabel(route.vehicleType);
+    const defaultDesc = vehicleLabel
+      ? `Transportasi (${vehicleLabel}): ${route.originLocation} - ${route.destinationLocation}`
+      : `Transportasi: ${route.originLocation} - ${route.destinationLocation}`;
+
+    const itemKey = String(route.id);
+    const customDesc = customMap[itemKey];
+    const description = (customDesc && customDesc.trim()) || defaultDesc;
+
+    const pickupStr = formatTransportRoutePickup(route.pickupDateTime);
+    const convNote =
+      params.fromCurrency !== params.targetCurrency
+        ? `Original: ${params.fromCurrency} ${origAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })} x Kurs ${params.exchangeRate}`
+        : '';
+    const notes = [pickupStr, convNote].filter(Boolean).join(' | ');
+
+    return {
+      itemKey,
+      routeId: route.id,
+      description,
+      notes,
+      quantity: 1,
+      originalAmount: origAmt.toFixed(2),
+      convertedAmount: convAmt.toFixed(2),
+      unitPrice: convAmt.toFixed(2),
+    };
+  });
+}
+
+function buildServiceOrderLineItems(params: {
+  meta: any;
+  totalPeople: number;
+  originalInvoiceAmount: number;
+  convertedInvoiceAmount: number;
+  fromCurrency: string;
+  targetCurrency: string;
+  exchangeRate: number;
+  customDescriptions?: Record<string, string>;
+}): MergedLineItemPreview[] {
+  const bundleItems: any[] = Array.isArray(params.meta?.bundleItems) ? params.meta.bundleItems : [];
+  if (bundleItems.length <= 1) return [];
+
+  const parsedItems = bundleItems.map((bItem: any) => {
+    const pax = parseInt(String(bItem.pax ?? params.totalPeople ?? 1), 10) || 1;
+    const origUnitPrice = parseFloat(String(bItem.unitPriceUSD ?? 0)) || 0;
+    const origLineTotal =
+      bItem.lineTotalUSD !== undefined
+        ? parseFloat(String(bItem.lineTotalUSD)) || 0
+        : Math.round(origUnitPrice * pax * 100) / 100;
+    return { bItem, pax, origLineTotal };
+  });
+
+  const bundleSum = parsedItems.reduce((sum, item) => sum + item.origLineTotal, 0);
+  if (Math.abs(bundleSum - params.originalInvoiceAmount) > 0.05) {
+    return [];
+  }
+
+  const isIdr = params.targetCurrency === 'IDR';
+  const roundAmt = (val: number) => (isIdr ? Math.round(val) : Math.round(val * 100) / 100);
+  const customMap = params.customDescriptions || {};
+
+  let runningConverted = 0;
+
+  return parsedItems.map(({ bItem, pax, origLineTotal }, idx) => {
+    const isLast = idx === parsedItems.length - 1;
+    const convAmt = isLast
+      ? roundAmt(params.convertedInvoiceAmount - runningConverted)
+      : roundAmt(origLineTotal * params.exchangeRate);
+    runningConverted = roundAmt(runningConverted + convAmt);
+
+    const unitPrice = pax > 0 ? Number((convAmt / pax).toFixed(2)) : convAmt;
+
+    const defaultName =
+      bItem.name ||
+      (bItem.productType === 'siskopatuh'
+        ? 'SISKOPATUH'
+        : bItem.productType === 'brn'
+          ? 'BRN'
+          : 'Visa Umrah');
+
+    const defaultNote =
+      bItem.description ||
+      (bItem.productType === 'siskopatuh'
+        ? 'Pendaftaran SISKOPATUH'
+        : bItem.productType === 'brn'
+          ? 'Booking Reference Number (BRN)'
+          : 'Penerbitan Visa Umrah Elektronik');
+
+    const itemKey = `so-${idx}-${bItem.productType || 'item'}`;
+    const customDesc = customMap[itemKey];
+    const description = (customDesc && customDesc.trim()) || defaultName;
+
+    const convNote =
+      params.fromCurrency !== params.targetCurrency
+        ? `Original: ${params.fromCurrency} ${origLineTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })} x Kurs ${params.exchangeRate}`
+        : '';
+    const notes = [defaultNote, convNote].filter(Boolean).join(' | ');
+
+    return {
+      itemKey,
+      description,
+      notes,
+      quantity: pax,
+      originalAmount: origLineTotal.toFixed(2),
+      convertedAmount: convAmt.toFixed(2),
+      unitPrice: unitPrice.toFixed(2),
+    };
+  });
+}
+
+// Helper: convert amount to target currency
+async function convertToTargetCurrency(
+  amount: number,
+  fromCurrency: string,
+  targetCurrency: string,
+  exchangeRates: Record<string, number>
+): Promise<{ convertedAmount: number; exchangeRate: number }> {
+  const from = fromCurrency.toUpperCase();
+  const to = targetCurrency.toUpperCase();
+
+  if (from === to) {
+    return { convertedAmount: amount, exchangeRate: 1 };
+  }
+
+  // Use cached exchange rates if available
+  const key = `${from}_to_${to}`;
+  const reverseKey = `${to}_to_${from}`;
+
+  if (exchangeRates[key]) {
+    return { convertedAmount: Math.round(amount * exchangeRates[key] * 100) / 100, exchangeRate: exchangeRates[key] };
+  }
+  if (exchangeRates[reverseKey]) {
+    const rate = 1 / exchangeRates[reverseKey];
+    return { convertedAmount: Math.round(amount * rate * 100) / 100, exchangeRate: rate };
+  }
+
+  // Fetch exchange rates if not cached
+  // Convert via IDR as intermediary
+  if (from === 'SAR' && to === 'IDR') {
+    const { getCurrentSarToIdrRate } = await import('../services/ExchangeRateService');
+    const rateData = await getCurrentSarToIdrRate();
+    exchangeRates[key] = rateData.rate;
+    return { convertedAmount: Math.round(amount * rateData.rate), exchangeRate: rateData.rate };
+  }
+  if (from === 'IDR' && to === 'SAR') {
+    const { getCurrentSarToIdrRate } = await import('../services/ExchangeRateService');
+    const rateData = await getCurrentSarToIdrRate();
+    const rate = 1 / rateData.rate;
+    exchangeRates[key] = rate;
+    return { convertedAmount: Math.round(amount * rate * 100) / 100, exchangeRate: rate };
+  }
+  if (from === 'USD' && to === 'IDR') {
+    const { getCurrentUsdToIdrRate } = await import('../services/ExchangeRateService');
+    const rateData = await getCurrentUsdToIdrRate();
+    exchangeRates[key] = rateData.rate;
+    return { convertedAmount: Math.round(amount * rateData.rate), exchangeRate: rateData.rate };
+  }
+  if (from === 'IDR' && to === 'USD') {
+    const { getCurrentUsdToIdrRate } = await import('../services/ExchangeRateService');
+    const rateData = await getCurrentUsdToIdrRate();
+    const rate = 1 / rateData.rate;
+    exchangeRates[key] = rate;
+    return { convertedAmount: Math.round(amount * rate * 100) / 100, exchangeRate: rate };
+  }
+  // SAR <-> USD: convert via IDR
+  if (from === 'SAR' && to === 'USD') {
+    const { getCurrentSarToIdrRate, getCurrentUsdToIdrRate } = await import('../services/ExchangeRateService');
+    const sarRate = await getCurrentSarToIdrRate();
+    const usdRate = await getCurrentUsdToIdrRate();
+    const rate = sarRate.rate / usdRate.rate;
+    exchangeRates[key] = rate;
+    return { convertedAmount: Math.round(amount * rate * 100) / 100, exchangeRate: rate };
+  }
+  if (from === 'USD' && to === 'SAR') {
+    const { getCurrentSarToIdrRate, getCurrentUsdToIdrRate } = await import('../services/ExchangeRateService');
+    const sarRate = await getCurrentSarToIdrRate();
+    const usdRate = await getCurrentUsdToIdrRate();
+    const rate = usdRate.rate / sarRate.rate;
+    exchangeRates[key] = rate;
+    return { convertedAmount: Math.round(amount * rate * 100) / 100, exchangeRate: rate };
+  }
+
+  // Fallback: no conversion possible
+  console.warn(`No exchange rate available for ${from} -> ${to}, using 1:1`);
+  return { convertedAmount: amount, exchangeRate: 1 };
+}
+
+// POST /api/invoices/merge/preview - Preview merge results without saving
+type MergeBookingServiceType = 'hotel' | 'transportation' | 'muthowif';
+
+// Unique per call even when several invoices are created in the same millisecond
+const sourceInvoiceNumber = (prefix: string, index: number) =>
+  `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}${index}`;
+
+/**
+ * Returns the active invoice of a booking, creating a draft one when the booking has none yet,
+ * so bookings can be billed together without opening each module first.
+ */
+async function getOrCreateBookingInvoice(serviceType: MergeBookingServiceType, bookingId: number, index: number) {
+  const issueDate = new Date();
+  const dueDate = new Date(issueDate.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const notCancelled = (statusColumn: any) => sql`${statusColumn} != 'cancelled'`;
+
+  if (serviceType === 'hotel') {
+    const [existing] = await db.select({ id: invoices.id, number: invoices.number }).from(invoices)
+      .where(sql`${eq(invoices.bookingId, bookingId)} AND ${notCancelled(invoices.status)}`)
+      .orderBy(desc(invoices.id)).limit(1);
+    if (existing) return { ...existing, type: serviceType, created: false };
+
+    const [booking] = await db.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
+    if (!booking) return null;
+    // Hotel invoices include extra service items (visa, bus, ...), same as POST /api/invoices
+    const extras = await db.select().from(bookingServiceItems).where(eq(bookingServiceItems.bookingId, bookingId));
+    const extraTotal = extras.reduce((sum, item) => sum + (Number((item as any).subtotal ?? 0) || 0), 0);
+
+    const [created] = await db.insert(invoices).values({
+      number: generateInvoiceNumber().replace(/(\d+)$/, `$1${index}`),
+      bookingId,
+      amount: ((Number(booking.totalAmount) || 0) + extraTotal).toFixed(2),
+      currency: 'SAR',
+      issueDate,
+      dueDate,
+      status: 'draft',
+      pdfUrl: null,
+    }).returning({ id: invoices.id, number: invoices.number });
+    return { ...created!, type: serviceType, created: true };
+  }
+
+  if (serviceType === 'transportation') {
+    const [existing] = await db.select({ id: transportationInvoices.id, number: transportationInvoices.number }).from(transportationInvoices)
+      .where(sql`${eq(transportationInvoices.transportationBookingId, bookingId)} AND ${notCancelled(transportationInvoices.status)}`)
+      .orderBy(desc(transportationInvoices.createdAt)).limit(1);
+    if (existing) return { ...existing, type: serviceType, created: false };
+
+    const [booking] = await db.select().from(transportationBookings).where(eq(transportationBookings.id, bookingId)).limit(1);
+    if (!booking) return null;
+    const [created] = await db.insert(transportationInvoices).values({
+      number: sourceInvoiceNumber('TI', index),
+      transportationBookingId: bookingId,
+      amount: booking.totalAmount || '0',
+      currency: booking.currency || 'SAR',
+      issueDate,
+      dueDate,
+      status: 'draft',
+    }).returning({ id: transportationInvoices.id, number: transportationInvoices.number });
+    return { ...created!, type: serviceType, created: true };
+  }
+
+  const [existing] = await db.select({ id: muthowifInvoices.id, number: muthowifInvoices.number }).from(muthowifInvoices)
+    .where(sql`${eq(muthowifInvoices.muthowifBookingId, bookingId)} AND ${notCancelled(muthowifInvoices.status)}`)
+    .orderBy(desc(muthowifInvoices.createdAt)).limit(1);
+  if (existing) return { ...existing, type: serviceType, created: false };
+
+  const [booking] = await db.select().from(muthowifBookings).where(eq(muthowifBookings.id, bookingId)).limit(1);
+  if (!booking) return null;
+  const [created] = await db.insert(muthowifInvoices).values({
+    number: sourceInvoiceNumber('MBI', index),
+    muthowifBookingId: bookingId,
+    amount: booking.totalAmount,
+    currency: booking.currency || 'SAR',
+    issueDate,
+    dueDate,
+    status: 'draft',
+  }).returning({ id: muthowifInvoices.id, number: muthowifInvoices.number });
+  return { ...created!, type: serviceType, created: true };
+}
+
+// POST /api/invoices/merge/from-bookings - Resolve bookings to invoices (auto-creating drafts) for a combined bill
+invoiceRoutes.post('/merge/from-bookings', requireAdminOrFinance, async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const selections: Array<{ serviceType: MergeBookingServiceType; id: number }> = Array.isArray(body?.bookings) ? body.bookings : [];
+    const allowedTypes: MergeBookingServiceType[] = ['hotel', 'transportation', 'muthowif'];
+
+    const unique = selections.filter((sel, i) =>
+      allowedTypes.includes(sel.serviceType) && Number.isInteger(sel.id) &&
+      selections.findIndex((o) => o.serviceType === sel.serviceType && o.id === sel.id) === i
+    );
+    if (unique.length < 2) {
+      return c.json({ error: 'Pilih minimal 2 booking untuk dibuatkan tagihan gabungan' }, 400);
+    }
+
+    // Invoices already billed inside another active merged invoice, to warn about double billing
+    const activeMerged = await db.select({ number: manualInvoices.number, meta: manualInvoices.meta, status: manualInvoices.status })
+      .from(manualInvoices)
+      .where(sql`${manualInvoices.meta} ->> 'isMerged' = 'true' AND ${manualInvoices.status} != 'cancelled'`);
+    const mergedInto = (type: string, invoiceId: number) =>
+      activeMerged.find((m) => ((m.meta as any)?.sourceInvoices || []).some((src: any) => src.invoiceType === type && src.invoiceId === invoiceId))?.number || null;
+
+    const resolved: any[] = [];
+    const warnings: string[] = [];
+
+    for (const [index, sel] of unique.entries()) {
+      const ref = await getOrCreateBookingInvoice(sel.serviceType, sel.id, index);
+      if (!ref) {
+        warnings.push(`Booking ${sel.serviceType} #${sel.id} tidak ditemukan`);
+        continue;
+      }
+      const invoice = await fetchInvoiceByTypeAndId({ id: ref.id, type: ref.type });
+      if (!invoice) continue;
+
+      const alreadyMergedInto = mergedInto(ref.type, ref.id);
+      if (alreadyMergedInto) {
+        warnings.push(`${invoice.number} (${invoice.bookingCode}) sudah ditagih di ${alreadyMergedInto}`);
+      }
+      resolved.push({ ...invoice, created: ref.created, alreadyMergedInto });
+    }
+
+    return c.json({
+      success: true,
+      data: {
+        invoices: resolved,
+        createdCount: resolved.filter((r) => r.created).length,
+        warnings,
+      },
+    });
+  } catch (error) {
+    console.error('Error preparing merge from bookings:', error);
+    return c.json({ error: 'Gagal menyiapkan tagihan gabungan dari booking' }, 500);
+  }
+});
+
+invoiceRoutes.post('/merge/preview', requireAdminOrFinance, async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const { invoices: invoiceSelections, targetCurrency = 'SAR' } = body;
+
+    if (!Array.isArray(invoiceSelections) || invoiceSelections.length < 2) {
+      return c.json({ error: 'Minimal 2 invoice untuk merge' }, 400);
+    }
+
+    const exchangeRates: Record<string, number> = {};
+    const items: any[] = [];
+    const warnings: string[] = [];
+    const uniqueClients = new Set<string>();
+    let totalAmount = 0;
+
+    for (const sel of invoiceSelections) {
+      const invoice = await fetchInvoiceByTypeAndId({
+        id: sel.id,
+        type: sel.type || detectInvoiceType(sel.number || ''),
+      });
+
+      if (!invoice) {
+        warnings.push(`Invoice ID ${sel.id} (${sel.type}) tidak ditemukan`);
+        continue;
+      }
+
+      const originalAmount = parseFloat(invoice.amount as string) || 0;
+      const fromCurrency = ((invoice.currency as string) || 'SAR').toUpperCase();
+      const to = targetCurrency.toUpperCase();
+
+      const { convertedAmount, exchangeRate } = await convertToTargetCurrency(
+        originalAmount, fromCurrency, to, exchangeRates
+      );
+
+      if ((invoice.status as string) === 'cancelled') {
+        warnings.push(`Invoice ${invoice.number} berstatus CANCELLED dan tidak bisa di-merge`);
+        continue;
+      }
+      if ((invoice.status as string) === 'paid') {
+        warnings.push(`Invoice ${invoice.number} sudah berstatus PAID`);
+      }
+
+      const clientName = (invoice.clientName as string) || 'Unknown';
+      uniqueClients.add(clientName);
+      totalAmount += convertedAmount;
+
+      const typeLabels: Record<string, string> = {
+        hotel: 'Hotel Booking',
+        transportation: 'Transportation',
+        service_order: 'Service Order',
+        custom_la: 'Custom LA',
+        muthowif: 'Muthowif',
+        agent_request: 'Agent Request',
+        manual: 'Manual Invoice',
+      };
+
+      const cleanDescription = (sel.description && String(sel.description).trim()) || buildMergedItemDescription(invoice);
+      const defaultQty = extractInvoiceQuantity(invoice);
+      const selQty = sel.quantity != null ? Number(sel.quantity) : 0;
+      const quantity = invoice.type === 'transportation' ? 1 : (selQty > 0 ? selQty : defaultQty);
+      const unitPrice = Number((convertedAmount / quantity).toFixed(2));
+      const originalUnitPrice = Number((originalAmount / quantity).toFixed(2));
+
+      const customLineItemDescs = sel.lineItemDescriptions || sel.routeDescriptions;
+
+      let lineItems: MergedLineItemPreview[] | undefined;
+      if (invoice.type === 'transportation' && invoice.bookingId) {
+        lineItems = await buildTransportationRouteLineItems({
+          bookingId: Number(invoice.bookingId),
+          originalInvoiceAmount: originalAmount,
+          convertedInvoiceAmount: convertedAmount,
+          fromCurrency,
+          targetCurrency: to,
+          exchangeRate,
+          customDescriptions: customLineItemDescs,
+        });
+      } else if (invoice.type === 'service_order') {
+        lineItems = buildServiceOrderLineItems({
+          meta: (invoice as any).meta,
+          totalPeople: Number((invoice as any).totalPeople || invoice.quantity || 1),
+          originalInvoiceAmount: originalAmount,
+          convertedInvoiceAmount: convertedAmount,
+          fromCurrency,
+          targetCurrency: to,
+          exchangeRate,
+          customDescriptions: customLineItemDescs,
+        });
+      }
+
+      items.push({
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.number,
+        type: invoice.type,
+        typeLabel: typeLabels[invoice.type] || invoice.type,
+        description: cleanDescription,
+        quantity,
+        unitPrice: unitPrice.toFixed(2),
+        originalAmount: originalAmount.toFixed(2),
+        originalUnitPrice: originalUnitPrice.toFixed(2),
+        originalCurrency: fromCurrency,
+        convertedAmount: convertedAmount.toFixed(2),
+        convertedCurrency: to,
+        exchangeRate,
+        clientName,
+        bookingCode: invoice.bookingCode,
+        status: invoice.status,
+        ...(lineItems && lineItems.length > 0 ? { lineItems } : {}),
+      });
+    }
+
+    return c.json({
+      success: true,
+      data: {
+        items,
+        totalAmount: totalAmount.toFixed(2),
+        targetCurrency: targetCurrency.toUpperCase(),
+        exchangeRates,
+        uniqueClients: Array.from(uniqueClients),
+        warnings,
+      },
+    });
+  } catch (error) {
+    console.error('Error previewing merge:', error);
+    return c.json({ error: 'Gagal membuat preview merge invoice' }, 500);
+  }
+});
+
+// POST /api/invoices/merge - Execute merge and create new merged invoice
+invoiceRoutes.post('/merge', requireAdminOrFinance, async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const {
+      invoices: invoiceSelections,
+      targetCurrency = 'SAR',
+      clientName,
+      clientEmail,
+      clientPhone,
+      clientAddress,
+      title,
+      dueDate,
+      issueDate,
+      notes,
+    } = body;
+
+    if (!Array.isArray(invoiceSelections) || invoiceSelections.length < 2) {
+      return c.json({ error: 'Minimal 2 invoice untuk merge' }, 400);
+    }
+    if (!clientName || !clientName.trim()) {
+      return c.json({ error: 'Nama client wajib diisi' }, 400);
+    }
+    if (!dueDate) {
+      return c.json({ error: 'Tanggal jatuh tempo wajib diisi' }, 400);
+    }
+
+    const exchangeRates: Record<string, number> = {};
+    const mergedItems: any[] = [];
+    const sourceInvoices: any[] = [];
+    let totalAmount = 0;
+
+    for (const sel of invoiceSelections) {
+      const invoice = await fetchInvoiceByTypeAndId({
+        id: sel.id,
+        type: sel.type || (sel.number ? detectInvoiceType(sel.number) : undefined),
+        number: sel.number,
+      });
+
+      if (!invoice) {
+        return c.json({ error: `Invoice ${sel.number || sel.id} tidak ditemukan` }, 404);
+      }
+
+      if ((invoice.status as string) === 'cancelled') {
+        return c.json({ error: `Invoice ${invoice.number} berstatus CANCELLED, tidak bisa di-merge` }, 400);
+      }
+
+      const originalAmount = parseFloat(invoice.amount as string) || 0;
+      const fromCurrency = ((invoice.currency as string) || 'SAR').toUpperCase();
+      const to = targetCurrency.toUpperCase();
+
+      const { convertedAmount, exchangeRate } = await convertToTargetCurrency(
+        originalAmount, fromCurrency, to, exchangeRates
+      );
+
+      totalAmount += convertedAmount;
+
+      const typeLabels: Record<string, string> = {
+        hotel: 'Hotel Booking',
+        transportation: 'Transportation',
+        service_order: 'Service Order',
+        custom_la: 'Custom LA',
+        muthowif: 'Muthowif',
+        agent_request: 'Agent Request',
+        manual: 'Manual Invoice',
+      };
+
+      const cleanDescription = (sel.description && String(sel.description).trim()) || buildMergedItemDescription(invoice);
+      const defaultQty = extractInvoiceQuantity(invoice);
+      const selQty = sel.quantity != null ? Number(sel.quantity) : 0;
+      const quantity = invoice.type === 'transportation' ? 1 : (selQty > 0 ? selQty : defaultQty);
+      const unitPrice = Number((convertedAmount / quantity).toFixed(2));
+
+      const customLineItemDescs = sel.lineItemDescriptions || sel.routeDescriptions;
+
+      let expandedLineItems: MergedLineItemPreview[] = [];
+      if (invoice.type === 'transportation' && invoice.bookingId) {
+        expandedLineItems = await buildTransportationRouteLineItems({
+          bookingId: Number(invoice.bookingId),
+          originalInvoiceAmount: originalAmount,
+          convertedInvoiceAmount: convertedAmount,
+          fromCurrency,
+          targetCurrency: to,
+          exchangeRate,
+          customDescriptions: customLineItemDescs,
+        });
+      } else if (invoice.type === 'service_order') {
+        expandedLineItems = buildServiceOrderLineItems({
+          meta: (invoice as any).meta,
+          totalPeople: Number((invoice as any).totalPeople || invoice.quantity || 1),
+          originalInvoiceAmount: originalAmount,
+          convertedInvoiceAmount: convertedAmount,
+          fromCurrency,
+          targetCurrency: to,
+          exchangeRate,
+          customDescriptions: customLineItemDescs,
+        });
+      }
+
+      if (expandedLineItems.length > 0) {
+        for (const subItem of expandedLineItems) {
+          const subSubtotal = parseFloat(subItem.convertedAmount) || 0;
+          const subUnitPrice = parseFloat(subItem.unitPrice) || subSubtotal;
+          mergedItems.push({
+            description: subItem.description,
+            quantity: subItem.quantity,
+            unitPrice: subUnitPrice,
+            subtotal: subSubtotal,
+            notes: subItem.notes,
+          });
+        }
+      } else {
+        mergedItems.push({
+          description: cleanDescription,
+          quantity,
+          unitPrice,
+          subtotal: convertedAmount,
+          notes: fromCurrency !== to
+            ? `Original: ${fromCurrency} ${originalAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })} × Kurs ${exchangeRate}`
+            : '',
+        });
+      }
+
+      sourceInvoices.push({
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.number,
+        invoiceType: invoice.type,
+        quantity,
+        unitPrice,
+        originalAmount: originalAmount.toFixed(2),
+        originalCurrency: fromCurrency,
+        convertedAmount: convertedAmount.toFixed(2),
+        convertedCurrency: to,
+        exchangeRate,
+        bookingCode: invoice.bookingCode,
+        clientName: invoice.clientName,
+        status: invoice.status,
+      });
+    }
+
+    // Generate merged invoice number: INV-MRG-YYYY-XXXXXX
+    const year = new Date().getFullYear();
+    const randomSuffix = Math.floor(100000 + Math.random() * 900000);
+    const invoiceNumber = `INV-MRG-${year}-${randomSuffix}`;
+
+    const effectiveIssueDate = issueDate ? new Date(issueDate) : new Date();
+    const effectiveDueDate = new Date(dueDate);
+
+    const meta = {
+      isMerged: true,
+      sourceInvoices,
+      mergedAt: new Date().toISOString(),
+      targetCurrency: targetCurrency.toUpperCase(),
+      exchangeRates,
+    };
+
+    const newInvoiceData = {
+      number: invoiceNumber,
+      clientId: null,
+      clientName: clientName.trim(),
+      clientEmail: clientEmail?.trim() || null,
+      clientPhone: clientPhone?.trim() || null,
+      clientAddress: clientAddress?.trim() || null,
+      title: title?.trim() || `Merged Invoice (${sourceInvoices.length} invoices)`,
+      amount: totalAmount.toFixed(2),
+      paidAmount: '0.00',
+      currency: targetCurrency.toUpperCase(),
+      issueDate: effectiveIssueDate,
+      dueDate: effectiveDueDate,
+      status: 'draft' as const,
+      items: mergedItems,
+      paymentTerms: null,
+      notes: notes?.trim() || null,
+      pdfUrl: null as string | null,
+      meta,
+    };
+
+    const [inserted] = await db.insert(manualInvoices).values(newInvoiceData as any).returning();
+    if (!inserted) {
+      throw new Error('Gagal menyimpan merged invoice');
+    }
+
+    // Generate PDF and upload to MinIO
+    try {
+      const pdfUrl = await generateManualInvoicePDF({
+        ...inserted,
+        items: mergedItems,
+        paymentTerms: null,
+        meta,
+      });
+      await db.update(manualInvoices).set({ pdfUrl }).where(eq(manualInvoices.id, inserted.id));
+      inserted.pdfUrl = pdfUrl;
+    } catch (pdfErr) {
+      console.error('Failed to generate PDF for merged invoice:', pdfErr);
+    }
+
+    return c.json({
+      success: true,
+      message: `Berhasil menggabungkan ${sourceInvoices.length} invoice menjadi ${invoiceNumber}`,
+      data: {
+        id: inserted.id,
+        number: inserted.number,
+        amount: inserted.amount,
+        currency: inserted.currency,
+        sourceCount: sourceInvoices.length,
+        pdfUrl: inserted.pdfUrl,
+        downloadUrl: `/api/invoices/by-number/${invoiceNumber}`,
+      },
+    }, 201);
+  } catch (error) {
+    console.error('Error merging invoices:', error);
+    return c.json({ error: 'Gagal menggabungkan invoice' }, 500);
+  }
+});
+
 // POST /api/invoices/manual - Create manual invoice without booking
 invoiceRoutes.post('/manual', requireAdminOrFinance, async (c) => {
   try {
@@ -584,7 +1763,8 @@ invoiceRoutes.post('/manual', requireAdminOrFinance, async (c) => {
       issueDate,
       currency = 'SAR',
       items,
-      notes
+      notes,
+      paymentTerms
     } = body;
 
     if (!clientName || !clientName.trim()) {
@@ -620,6 +1800,10 @@ invoiceRoutes.post('/manual', requireAdminOrFinance, async (c) => {
     const randomSuffix = Math.floor(100000 + Math.random() * 900000);
     const invoiceNumber = `INV-MAN-${year}-${randomSuffix}`;
 
+    const effectiveIssueDate = issueDate ? new Date(issueDate) : new Date();
+    const effectiveDueDate = new Date(dueDate);
+    const normalizedTerms = normalizePaymentTerms(paymentTerms, totalAmount, effectiveIssueDate, effectiveDueDate);
+
     const newInvoiceData = {
       number: invoiceNumber,
       clientId: clientId ? parseInt(clientId) : null,
@@ -631,10 +1815,11 @@ invoiceRoutes.post('/manual', requireAdminOrFinance, async (c) => {
       amount: totalAmount.toFixed(2),
       paidAmount: '0.00',
       currency: (currency || 'SAR').toUpperCase(),
-      issueDate: issueDate ? new Date(issueDate) : new Date(),
-      dueDate: new Date(dueDate),
+      issueDate: effectiveIssueDate,
+      dueDate: effectiveDueDate,
       status: 'draft' as const,
       items: validatedItems,
+      paymentTerms: normalizedTerms,
       notes: notes?.trim() || null,
       pdfUrl: null as string | null
     };
@@ -648,7 +1833,8 @@ invoiceRoutes.post('/manual', requireAdminOrFinance, async (c) => {
     try {
       const pdfUrl = await generateManualInvoicePDF({
         ...inserted,
-        items: validatedItems
+        items: validatedItems,
+        paymentTerms: normalizedTerms,
       });
       await db.update(manualInvoices).set({ pdfUrl }).where(eq(manualInvoices.id, inserted.id));
       inserted.pdfUrl = pdfUrl;
@@ -665,6 +1851,717 @@ invoiceRoutes.post('/manual', requireAdminOrFinance, async (c) => {
   } catch (error) {
     console.error('Error creating manual invoice:', error);
     return c.json({ error: 'Gagal membuat invoice manual' }, 500);
+  }
+});
+
+// GET /api/invoices/manual/:id - Get full manual invoice details with payments and receipts
+invoiceRoutes.get('/manual/:id', requireAdminOrFinance, async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'));
+    if (!id || isNaN(id)) {
+      return c.json({ error: 'Invalid manual invoice ID' }, 400);
+    }
+
+    const [invoice] = await db
+      .select()
+      .from(manualInvoices)
+      .where(eq(manualInvoices.id, id))
+      .limit(1);
+
+    if (!invoice) {
+      return c.json({ error: 'Invoice manual tidak ditemukan' }, 404);
+    }
+
+    let clientData: any = null;
+    let clientDepositBalance = 0;
+
+    if (invoice.clientId) {
+      const [foundClient] = await db.select().from(clients).where(eq(clients.id, invoice.clientId)).limit(1);
+      clientData = foundClient || null;
+
+      const [deposit] = await db.select().from(clientDeposits).where(eq(clientDeposits.clientId, invoice.clientId)).limit(1);
+      if (deposit) {
+        clientDepositBalance = parseFloat(deposit.currentBalance || '0');
+      }
+    }
+
+    const payments = await db
+      .select()
+      .from(manualInvoicePayments)
+      .where(eq(manualInvoicePayments.manualInvoiceId, id))
+      .orderBy(manualInvoicePayments.paidAt);
+
+    const receipts = await db
+      .select()
+      .from(manualInvoiceReceipts)
+      .where(eq(manualInvoiceReceipts.manualInvoiceId, id))
+      .orderBy(manualInvoiceReceipts.createdAt);
+
+    const totalAmount = parseFloat(invoice.amount || '0');
+    const paidAmount = parseFloat(invoice.paidAmount || '0');
+    const remainingBalance = Math.max(0, totalAmount - paidAmount);
+
+    const effectivePaymentTerms = (invoice.paymentTerms && Array.isArray(invoice.paymentTerms) && invoice.paymentTerms.length > 0)
+      ? invoice.paymentTerms
+      : null;
+
+    return c.json({
+      success: true,
+      data: {
+        ...invoice,
+        paymentTerms: effectivePaymentTerms,
+        client: clientData,
+        summary: {
+          totalAmount,
+          paidAmount,
+          remainingBalance,
+          currency: invoice.currency || 'SAR',
+          clientDepositBalance,
+        },
+        payments,
+        receipts,
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching manual invoice:', error);
+    return c.json({ error: 'Gagal mengambil data manual invoice' }, 500);
+  }
+});
+
+// PUT /api/invoices/manual/:id - Edit/update manual invoice
+invoiceRoutes.put('/manual/:id', requireAdminOrFinance, async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'));
+    if (!id || isNaN(id)) {
+      return c.json({ error: 'Invalid manual invoice ID' }, 400);
+    }
+
+    const [existing] = await db
+      .select()
+      .from(manualInvoices)
+      .where(eq(manualInvoices.id, id))
+      .limit(1);
+
+    if (!existing) {
+      return c.json({ error: 'Invoice manual tidak ditemukan' }, 404);
+    }
+
+    const body = await c.req.json().catch(() => ({}));
+    const {
+      clientId,
+      clientName,
+      clientEmail,
+      clientPhone,
+      clientAddress,
+      title,
+      dueDate,
+      issueDate,
+      currency = 'SAR',
+      items,
+      notes,
+      paymentTerms
+    } = body;
+
+    if (!clientName || !clientName.trim()) {
+      return c.json({ error: 'Nama client wajib diisi' }, 400);
+    }
+
+    if (!dueDate) {
+      return c.json({ error: 'Tanggal jatuh tempo wajib diisi' }, 400);
+    }
+
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      return c.json({ error: 'Minimal harus ada 1 item layanan' }, 400);
+    }
+
+    let totalAmount = 0;
+    const validatedItems = items.map((item: any) => {
+      const quantity = Math.max(1, parseInt(item.quantity) || 1);
+      const unitPrice = Math.max(0, parseFloat(item.unitPrice) || 0);
+      const subtotal = quantity * unitPrice;
+      totalAmount += subtotal;
+      return {
+        description: (item.description || '').trim() || 'Item Layanan',
+        quantity,
+        unitPrice,
+        subtotal,
+        notes: (item.notes || '').trim() || ''
+      };
+    });
+
+    const currentPaid = parseFloat(existing.paidAmount || '0');
+    let newStatus = existing.status;
+    if (currentPaid >= totalAmount && totalAmount > 0) {
+      newStatus = 'paid';
+    } else if (currentPaid > 0) {
+      newStatus = 'sent';
+    }
+
+    const effectiveIssueDate = issueDate ? new Date(issueDate) : existing.issueDate;
+    const effectiveDueDate = new Date(dueDate);
+    const normalizedTerms = normalizePaymentTerms(paymentTerms, totalAmount, effectiveIssueDate, effectiveDueDate);
+
+    const updatePayload = {
+      clientId: clientId ? parseInt(clientId) : null,
+      clientName: clientName.trim(),
+      clientEmail: clientEmail?.trim() || null,
+      clientPhone: clientPhone?.trim() || null,
+      clientAddress: clientAddress?.trim() || null,
+      title: title?.trim() || null,
+      amount: totalAmount.toFixed(2),
+      currency: (currency || 'SAR').toUpperCase(),
+      issueDate: effectiveIssueDate,
+      dueDate: effectiveDueDate,
+      status: newStatus,
+      items: validatedItems,
+      paymentTerms: normalizedTerms,
+      notes: notes?.trim() || null,
+      updatedAt: new Date(),
+    };
+
+    const [updated] = await db
+      .update(manualInvoices)
+      .set(updatePayload as any)
+      .where(eq(manualInvoices.id, id))
+      .returning();
+
+    if (!updated) {
+      return c.json({ error: 'Gagal memperbarui invoice manual' }, 500);
+    }
+
+    // Regenerate PDF
+    try {
+      const pdfUrl = await generateManualInvoicePDF({
+        ...updated,
+        items: validatedItems,
+        paymentTerms: normalizedTerms,
+      });
+      await db.update(manualInvoices).set({ pdfUrl }).where(eq(manualInvoices.id, id));
+      updated.pdfUrl = pdfUrl;
+    } catch (pdfErr) {
+      console.error('Failed to regenerate manual invoice PDF:', pdfErr);
+    }
+
+    return c.json({
+      success: true,
+      message: 'Invoice manual berhasil diperbarui',
+      data: updated,
+      downloadUrl: `/api/invoices/by-number/${updated.number}`
+    });
+  } catch (error) {
+    console.error('Error updating manual invoice:', error);
+    return c.json({ error: 'Gagal memperbarui invoice manual' }, 500);
+  }
+});
+
+// POST /api/invoices/manual/:id/pay - Record payment for manual invoice
+invoiceRoutes.post('/manual/:id/pay', requireAdminOrFinance, async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'));
+    if (!id || isNaN(id)) return c.json({ error: 'Invalid manual invoice ID' }, 400);
+
+    const body = await c.req.json().catch(() => ({}));
+    const method = body?.method as 'bank_transfer' | 'deposit' | 'cash' | undefined;
+    const amountNum = body?.amount !== undefined ? parseFloat(body.amount) : undefined;
+    const referenceNumber: string | undefined = body?.referenceNumber;
+    const description: string | undefined = body?.description;
+    const autoGenerateReceipt: boolean = body?.autoGenerateReceipt !== false;
+    const idrAmount: number | undefined = body?.idrAmount !== undefined ? parseFloat(body.idrAmount) : undefined;
+    const exchangeRate: number | undefined = body?.exchangeRate !== undefined ? parseFloat(body.exchangeRate) : undefined;
+
+    const allowedMethods = ['bank_transfer', 'deposit', 'cash'];
+    if (!method || !allowedMethods.includes(method)) {
+      return c.json({ error: 'Metode pembayaran tidak valid. Pilih: Transfer Bank, Saldo Deposit, atau Tunai' }, 400);
+    }
+    if (amountNum === undefined || isNaN(amountNum) || amountNum <= 0) {
+      return c.json({ error: 'Nominal pembayaran harus lebih besar dari 0' }, 400);
+    }
+
+    const [invoice] = await db
+      .select()
+      .from(manualInvoices)
+      .where(eq(manualInvoices.id, id))
+      .limit(1);
+
+    if (!invoice) return c.json({ error: 'Invoice manual tidak ditemukan' }, 404);
+
+    const totalAmount = parseFloat(invoice.amount || '0');
+    const currentPaid = parseFloat(invoice.paidAmount || '0');
+    const remainingBalance = Math.max(0, totalAmount - currentPaid);
+
+    if (remainingBalance <= 0) {
+      return c.json({ error: 'Invoice ini sudah lunas. Tidak ada sisa tagihan.' }, 400);
+    }
+
+    const [clientRow] = invoice.clientId
+      ? await db.select().from(clients).where(eq(clients.id, invoice.clientId)).limit(1)
+      : [null];
+
+    const result = await db.transaction(async (tx) => {
+      let depositUsed = 0;
+
+      if (method === 'deposit') {
+        if (!invoice.clientId) {
+          throw new Error('Klien tidak terhubung untuk pemotongan saldo deposit');
+        }
+
+        const depRows = await tx
+          .select()
+          .from(clientDeposits)
+          .where(eq(clientDeposits.clientId, invoice.clientId))
+          .limit(1);
+
+        const currentBalance = depRows.length > 0 ? parseFloat(depRows[0]!.currentBalance) : 0;
+        depositUsed = Math.min(amountNum, remainingBalance);
+
+        if (currentBalance < depositUsed) {
+          throw new Error(`Saldo deposit klien tidak mencukupi (Saldo: ${currentBalance.toLocaleString()} SAR, Diperlukan: ${depositUsed.toLocaleString()} SAR)`);
+        }
+
+        const newBalance = currentBalance - depositUsed;
+        const newTotalUsed = (depRows.length > 0 ? parseFloat(depRows[0]!.totalUsed) : 0) + depositUsed;
+
+        await tx
+          .update(clientDeposits)
+          .set({
+            currentBalance: newBalance.toString(),
+            totalUsed: newTotalUsed.toString(),
+            lastTransactionAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(clientDeposits.clientId, invoice.clientId));
+
+        await tx.insert(depositTransactions).values({
+          clientId: invoice.clientId,
+          type: 'usage',
+          amount: depositUsed.toString(),
+          balanceBefore: currentBalance.toString(),
+          balanceAfter: newBalance.toString(),
+          currency: invoice.currency || 'SAR',
+          status: 'completed',
+          description: description || `Pembayaran Invoice ${invoice.number}`,
+          referenceNumber: referenceNumber || `DEP-INV-${Date.now()}`,
+          processedAt: new Date(),
+        });
+      }
+
+      const effectivePayAmount = method === 'deposit' ? depositUsed : Math.min(amountNum, remainingBalance);
+      const newPaidTotal = currentPaid + effectivePayAmount;
+      const newRemaining = Math.max(0, totalAmount - newPaidTotal);
+      const isPaidFull = newPaidTotal >= totalAmount;
+      const newInvoiceStatus: 'draft' | 'sent' | 'paid' | 'overdue' | 'cancelled' = isPaidFull ? 'paid' : 'sent';
+
+      const existingPayments = await tx
+        .select()
+        .from(manualInvoicePayments)
+        .where(eq(manualInvoicePayments.manualInvoiceId, id));
+
+      const terminNumber = existingPayments.length + 1;
+      let terminLabel = `Termin #${terminNumber}`;
+      if (isPaidFull && terminNumber === 1) {
+        terminLabel = 'Pelunasan (Lunas Penuh)';
+      } else if (isPaidFull) {
+        terminLabel = `Termin #${terminNumber} (Pelunasan)`;
+      } else if (terminNumber === 1) {
+        terminLabel = 'Termin #1 (Uang Muka / DP)';
+      }
+
+      const receiptNumber = `RCP-MAN-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
+
+      const [paymentRecord] = await tx
+        .insert(manualInvoicePayments)
+        .values({
+          manualInvoiceId: id,
+          amount: effectivePayAmount.toString(),
+          currency: invoice.currency || 'SAR',
+          method,
+          referenceNumber: referenceNumber || (method === 'deposit' ? `DEP-${Date.now()}` : `PAY-${Date.now()}`),
+          paidAt: new Date(),
+          status: 'completed',
+          meta: {
+            description: description || null,
+            termin: terminNumber,
+            terminLabel,
+            receiptNumber,
+            idrAmount: idrAmount && !isNaN(idrAmount) ? idrAmount : undefined,
+            exchangeRate: exchangeRate && !isNaN(exchangeRate) ? exchangeRate : undefined,
+          },
+        })
+        .returning();
+
+      // Merged invoice: forward the payment to each source invoice so every booking shows the right status
+      const invoiceMeta: any = invoice.meta || {};
+      let allocations: PaymentAllocation[] = [];
+      if (invoiceMeta.isMerged && Array.isArray(invoiceMeta.sourceInvoices) && invoiceMeta.sourceInvoices.length > 0) {
+        const priorAllocations: PaymentAllocation[] = Array.isArray(invoiceMeta.paymentAllocations) ? invoiceMeta.paymentAllocations : [];
+        allocations = await allocateMergedInvoicePayment(tx, {
+          mergedInvoiceNumber: invoice.number,
+          mergedPaymentId: paymentRecord!.id,
+          sourceInvoices: invoiceMeta.sourceInvoices,
+          priorAllocations,
+          amount: effectivePayAmount,
+          method,
+          referenceNumber: paymentRecord!.referenceNumber || `PAY-${Date.now()}`,
+          paidAt: paymentRecord!.paidAt,
+        });
+
+        await tx
+          .update(manualInvoicePayments)
+          .set({ meta: { ...(paymentRecord!.meta as any), allocations } })
+          .where(eq(manualInvoicePayments.id, paymentRecord!.id));
+      }
+
+      await tx
+        .update(manualInvoices)
+        .set({
+          paidAmount: newPaidTotal.toString(),
+          status: newInvoiceStatus,
+          ...(allocations.length > 0 && {
+            meta: {
+              ...invoiceMeta,
+              paymentAllocations: [
+                ...(Array.isArray(invoiceMeta.paymentAllocations) ? invoiceMeta.paymentAllocations : []),
+                ...allocations.map((a) => ({ ...a, paymentId: paymentRecord!.id })),
+              ],
+            },
+          }),
+          updatedAt: new Date(),
+        })
+        .where(eq(manualInvoices.id, id));
+
+      return {
+        allocations,
+        payment: paymentRecord!,
+        newPaidTotal,
+        newRemaining,
+        isPaidFull,
+        effectivePayAmount,
+        terminNumber,
+        terminLabel,
+        receiptNumber,
+      };
+    });
+
+    let receiptRecord = null;
+    if (autoGenerateReceipt) {
+      try {
+        const receiptNumber = result.receiptNumber;
+        const newReceiptData: NewManualInvoiceReceipt = {
+          manualInvoiceId: id,
+          paymentId: result.payment.id,
+          number: receiptNumber,
+          totalAmount: totalAmount.toString(),
+          paidAmount: result.effectivePayAmount.toString(),
+          balanceDue: result.newRemaining.toString(),
+          currency: invoice.currency || 'SAR',
+          issueDate: new Date(),
+          payerName: invoice.clientName,
+          payerEmail: invoice.clientEmail || null,
+          payerPhone: invoice.clientPhone || null,
+          payerAddress: invoice.clientAddress || null,
+          pdfUrl: '',
+          meta: {
+            termin: result.terminNumber,
+            terminLabel: result.terminLabel,
+            referenceNumber: result.payment.referenceNumber,
+            paymentMethod: method,
+            description: description || null,
+            idrAmount: idrAmount && !isNaN(idrAmount) ? idrAmount : undefined,
+            exchangeRate: exchangeRate && !isNaN(exchangeRate) ? exchangeRate : undefined,
+          },
+        };
+
+        const pdfBuffer = await generateManualInvoiceReceiptPDF(
+          newReceiptData,
+          invoice,
+          clientRow
+        );
+
+        const pdfUrl = await uploadToMinio(`receipts/${receiptNumber}.pdf`, pdfBuffer, 'application/pdf');
+        newReceiptData.pdfUrl = pdfUrl;
+
+        const [created] = await db.insert(manualInvoiceReceipts).values(newReceiptData).returning();
+        receiptRecord = created;
+      } catch (receiptErr) {
+        console.error('Failed to generate receipt for manual invoice:', receiptErr);
+      }
+    }
+
+    // Regenerate manual invoice PDF with updated payments & dynamic termin breakdown
+    try {
+      const [freshInv] = await db.select().from(manualInvoices).where(eq(manualInvoices.id, id)).limit(1);
+      if (freshInv) {
+        const freshPdfUrl = await generateManualInvoicePDF(freshInv);
+        await db.update(manualInvoices).set({ pdfUrl: freshPdfUrl }).where(eq(manualInvoices.id, id));
+      }
+    } catch (pdfErr) {
+      console.error('Failed to regenerate manual invoice PDF after payment:', pdfErr);
+    }
+
+    return c.json({
+      success: true,
+      message: 'Pembayaran invoice manual berhasil dicatat',
+      data: {
+        payment: result.payment,
+        receipt: receiptRecord,
+        allocations: result.allocations,
+        summary: {
+          totalAmount,
+          paidAmount: result.newPaidTotal,
+          remainingBalance: result.newRemaining,
+          currency: invoice.currency || 'SAR',
+        }
+      }
+    });
+  } catch (error: any) {
+    console.error('Error recording manual invoice payment:', error);
+    return c.json({ error: error?.message || 'Gagal memproses pembayaran' }, 500);
+  }
+});
+
+// DELETE /api/invoices/manual/:id/payments/:paymentId - Cancel/delete manual invoice payment
+invoiceRoutes.delete('/manual/:id/payments/:paymentId', requireAdminOrFinance, async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'));
+    const paymentId = parseInt(c.req.param('paymentId'));
+    if (!id || !paymentId || isNaN(id) || isNaN(paymentId)) {
+      return c.json({ error: 'Invalid parameters' }, 400);
+    }
+
+    const [invoice] = await db.select().from(manualInvoices).where(eq(manualInvoices.id, id)).limit(1);
+    if (!invoice) return c.json({ error: 'Invoice manual tidak ditemukan' }, 404);
+
+    const [payment] = await db.select().from(manualInvoicePayments).where(eq(manualInvoicePayments.id, paymentId)).limit(1);
+    if (!payment || payment.manualInvoiceId !== id) {
+      return c.json({ error: 'Data pembayaran tidak ditemukan' }, 404);
+    }
+
+    const payAmt = parseFloat(payment.amount || '0');
+
+    await db.transaction(async (tx) => {
+      // If method was deposit, refund to client
+      if (payment.method === 'deposit' && invoice.clientId) {
+        const depRows = await tx.select().from(clientDeposits).where(eq(clientDeposits.clientId, invoice.clientId)).limit(1);
+        if (depRows.length > 0) {
+          const currentBal = parseFloat(depRows[0]!.currentBalance || '0');
+          const currentUsed = parseFloat(depRows[0]!.totalUsed || '0');
+          const newBal = currentBal + payAmt;
+          const newUsed = Math.max(0, currentUsed - payAmt);
+
+          await tx.update(clientDeposits).set({
+            currentBalance: newBal.toString(),
+            totalUsed: newUsed.toString(),
+            lastTransactionAt: new Date(),
+            updatedAt: new Date(),
+          }).where(eq(clientDeposits.clientId, invoice.clientId));
+
+          await tx.insert(depositTransactions).values({
+            clientId: invoice.clientId,
+            type: 'refund',
+            amount: payAmt.toString(),
+            balanceBefore: currentBal.toString(),
+            balanceAfter: newBal.toString(),
+            currency: invoice.currency || 'SAR',
+            status: 'completed',
+            description: `Refund pembatalan pembayaran Invoice ${invoice.number}`,
+            referenceNumber: `REFUND-${Date.now()}`,
+            processedAt: new Date(),
+          });
+        }
+      }
+
+      // Merged invoice: undo the amounts forwarded to the source bookings
+      const paymentAllocations: PaymentAllocation[] = (payment.meta as any)?.allocations || [];
+      if (paymentAllocations.length > 0) {
+        await reverseMergedInvoicePayment(tx, { mergedPaymentId: paymentId, allocations: paymentAllocations });
+      }
+
+      // Delete linked receipts
+      await tx.delete(manualInvoiceReceipts).where(eq(manualInvoiceReceipts.paymentId, paymentId));
+
+      // Delete payment
+      await tx.delete(manualInvoicePayments).where(eq(manualInvoicePayments.id, paymentId));
+
+      // Recalculate invoice paid amount
+      const remainingPayments = await tx.select().from(manualInvoicePayments).where(eq(manualInvoicePayments.manualInvoiceId, id));
+      const newPaidTotal = remainingPayments.reduce((s, p) => s + (parseFloat(p.amount || '0') || 0), 0);
+      const totalAmount = parseFloat(invoice.amount || '0');
+      const isPaidFull = newPaidTotal >= totalAmount && totalAmount > 0;
+      const newStatus = isPaidFull ? 'paid' : newPaidTotal > 0 ? 'sent' : 'draft';
+
+      const invoiceMeta: any = invoice.meta || {};
+      await tx.update(manualInvoices).set({
+        paidAmount: newPaidTotal.toString(),
+        status: newStatus,
+        ...(Array.isArray(invoiceMeta.paymentAllocations) && {
+          meta: {
+            ...invoiceMeta,
+            paymentAllocations: invoiceMeta.paymentAllocations.filter((a: any) => a.paymentId !== paymentId),
+          },
+        }),
+        updatedAt: new Date(),
+      }).where(eq(manualInvoices.id, id));
+    });
+
+    // Regenerate manual invoice PDF after payment deletion
+    try {
+      const [freshInv] = await db.select().from(manualInvoices).where(eq(manualInvoices.id, id)).limit(1);
+      if (freshInv) {
+        const freshPdfUrl = await generateManualInvoicePDF(freshInv);
+        await db.update(manualInvoices).set({ pdfUrl: freshPdfUrl }).where(eq(manualInvoices.id, id));
+      }
+    } catch (pdfErr) {
+      console.error('Failed to regenerate manual invoice PDF after payment deletion:', pdfErr);
+    }
+
+    return c.json({ success: true, message: 'Pembayaran berhasil dibatalkan dan dihapus' });
+  } catch (error: any) {
+    console.error('Error deleting manual invoice payment:', error);
+    return c.json({ error: error?.message || 'Gagal menghapus pembayaran' }, 500);
+  }
+});
+
+// PUT /api/invoices/manual/:id/payments/:paymentId - Edit payment nominal, kurs, or metadata
+invoiceRoutes.put('/manual/:id/payments/:paymentId', requireAdminOrFinance, async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'));
+    const paymentId = parseInt(c.req.param('paymentId'));
+    if (!id || !paymentId || isNaN(id) || isNaN(paymentId)) {
+      return c.json({ error: 'Invalid parameters' }, 400);
+    }
+
+    const [invoice] = await db.select().from(manualInvoices).where(eq(manualInvoices.id, id)).limit(1);
+    if (!invoice) return c.json({ error: 'Invoice manual tidak ditemukan' }, 404);
+
+    const [payment] = await db.select().from(manualInvoicePayments).where(eq(manualInvoicePayments.id, paymentId)).limit(1);
+    if (!payment || payment.manualInvoiceId !== id) {
+      return c.json({ error: 'Data pembayaran tidak ditemukan' }, 404);
+    }
+
+    const body = await c.req.json().catch(() => ({}));
+    const newAmountNum = body?.amount !== undefined ? parseFloat(body.amount) : undefined;
+    const newMethod = body?.method;
+    const newRef = body?.referenceNumber;
+    const newDesc = body?.description;
+    const newPaidAt = body?.paidAt ? new Date(body.paidAt) : undefined;
+    const idrAmount = body?.idrAmount !== undefined ? parseFloat(body.idrAmount) : undefined;
+    const exchangeRate = body?.exchangeRate !== undefined ? parseFloat(body.exchangeRate) : undefined;
+
+    const currentMeta = (payment.meta as any) || {};
+    const updatedMeta = {
+      ...currentMeta,
+      description: newDesc !== undefined ? newDesc : currentMeta.description,
+      idrAmount: idrAmount !== undefined && !isNaN(idrAmount) ? idrAmount : currentMeta.idrAmount,
+      exchangeRate: exchangeRate !== undefined && !isNaN(exchangeRate) ? exchangeRate : currentMeta.exchangeRate,
+    };
+
+    const updateData: any = {
+      meta: updatedMeta,
+      updatedAt: new Date(),
+    };
+    if (newAmountNum !== undefined && !isNaN(newAmountNum) && newAmountNum > 0) {
+      updateData.amount = newAmountNum.toString();
+    }
+    if (newMethod) updateData.method = newMethod;
+    if (newRef !== undefined) updateData.referenceNumber = newRef;
+    if (newPaidAt) updateData.paidAt = newPaidAt;
+
+    await db.update(manualInvoicePayments).set(updateData).where(eq(manualInvoicePayments.id, paymentId));
+
+    // Merged invoice: a changed nominal must be re-forwarded to the source bookings
+    const previousAllocations: PaymentAllocation[] = currentMeta.allocations || [];
+    if (updateData.amount && parseFloat(updateData.amount) !== parseFloat(payment.amount) && previousAllocations.length > 0) {
+      const invoiceMeta: any = invoice.meta || {};
+      const otherAllocations: PaymentAllocation[] = (invoiceMeta.paymentAllocations || []).filter((a: any) => a.paymentId !== paymentId);
+
+      await db.transaction(async (tx) => {
+        await reverseMergedInvoicePayment(tx, { mergedPaymentId: paymentId, allocations: previousAllocations });
+        const allocations = await allocateMergedInvoicePayment(tx, {
+          mergedInvoiceNumber: invoice.number,
+          mergedPaymentId: paymentId,
+          sourceInvoices: invoiceMeta.sourceInvoices || [],
+          priorAllocations: otherAllocations,
+          amount: parseFloat(updateData.amount),
+          method: updateData.method || payment.method || 'bank_transfer',
+          referenceNumber: updateData.referenceNumber ?? payment.referenceNumber ?? `PAY-${Date.now()}`,
+          paidAt: updateData.paidAt || payment.paidAt,
+        });
+
+        await tx.update(manualInvoicePayments)
+          .set({ meta: { ...updatedMeta, allocations } })
+          .where(eq(manualInvoicePayments.id, paymentId));
+        await tx.update(manualInvoices)
+          .set({
+            meta: {
+              ...invoiceMeta,
+              paymentAllocations: [...otherAllocations, ...allocations.map((a) => ({ ...a, paymentId }))],
+            },
+          })
+          .where(eq(manualInvoices.id, id));
+      });
+    }
+
+    // Recalculate invoice total paid
+    const allPayments = await db.select().from(manualInvoicePayments).where(eq(manualInvoicePayments.manualInvoiceId, id));
+    const newPaidTotal = allPayments.reduce((s, p) => s + (parseFloat(p.amount || '0') || 0), 0);
+    const totalAmount = parseFloat(invoice.amount || '0');
+    const isPaidFull = newPaidTotal >= totalAmount && totalAmount > 0;
+    const newStatus = isPaidFull ? 'paid' : newPaidTotal > 0 ? 'sent' : 'draft';
+
+    await db.update(manualInvoices).set({
+      paidAmount: newPaidTotal.toString(),
+      status: newStatus,
+      updatedAt: new Date(),
+    }).where(eq(manualInvoices.id, id));
+
+    // Also update linked receipt if exists
+    const [linkedReceipt] = await db.select().from(manualInvoiceReceipts).where(eq(manualInvoiceReceipts.paymentId, paymentId)).limit(1);
+    if (linkedReceipt) {
+      const receiptMeta = (linkedReceipt.meta as any) || {};
+      const updatedReceiptMeta = {
+        ...receiptMeta,
+        idrAmount: updatedMeta.idrAmount,
+        exchangeRate: updatedMeta.exchangeRate,
+        referenceNumber: newRef !== undefined ? newRef : receiptMeta.referenceNumber,
+      };
+      await db.update(manualInvoiceReceipts).set({
+        paidAmount: updateData.amount || linkedReceipt.paidAmount,
+        meta: updatedReceiptMeta,
+        updatedAt: new Date(),
+      }).where(eq(manualInvoiceReceipts.id, linkedReceipt.id));
+
+      // Regenerate receipt PDF
+      try {
+        const [freshReceipt] = await db.select().from(manualInvoiceReceipts).where(eq(manualInvoiceReceipts.id, linkedReceipt.id)).limit(1);
+        if (freshReceipt) {
+          const pdfBuffer = await generateManualInvoiceReceiptPDF(freshReceipt, invoice);
+          const pdfUrl = await uploadToMinio(`receipts/${freshReceipt.number}.pdf`, pdfBuffer, 'application/pdf');
+          await db.update(manualInvoiceReceipts).set({ pdfUrl }).where(eq(manualInvoiceReceipts.id, freshReceipt.id));
+        }
+      } catch (err) {
+        console.warn('Could not regenerate receipt PDF on payment edit:', err);
+      }
+    }
+
+    // Regenerate invoice PDF
+    try {
+      const [freshInv] = await db.select().from(manualInvoices).where(eq(manualInvoices.id, id)).limit(1);
+      if (freshInv) {
+        const pdfUrl = await generateManualInvoicePDF(freshInv);
+        await db.update(manualInvoices).set({ pdfUrl }).where(eq(manualInvoices.id, id));
+      }
+    } catch (err) {
+      console.warn('Could not regenerate invoice PDF on payment edit:', err);
+    }
+
+    return c.json({
+      success: true,
+      message: 'Data pembayaran & kurs berhasil diperbarui',
+      paymentId,
+    });
+  } catch (error: any) {
+    console.error('Error updating manual invoice payment:', error);
+    return c.json({ error: error?.message || 'Gagal memperbarui pembayaran' }, 500);
   }
 });
 
@@ -879,6 +2776,27 @@ invoiceRoutes.post('/:bookingId/generate', requireAdminOrFinance, async (c) => {
       // Proceed returning the insertedInvoice with null pdfUrl
     }
 
+    // Optional client invoice notification
+    const invoiceChannels: ('email' | 'whatsapp')[] = [];
+    if (body.sendEmail) invoiceChannels.push('email');
+    if (body.sendWhatsApp) invoiceChannels.push('whatsapp');
+
+    if (invoiceChannels.length > 0) {
+      notificationService.sendInvoice({
+        bookingId: bookingData.id,
+        clientId: bookingData.clientId || undefined,
+        invoiceNumber,
+        recipientName: bookingData.clientName || 'Pelanggan Musafirin',
+        recipientEmail: bookingData.clientEmail || undefined,
+        recipientPhone: bookingData.clientPhone || undefined,
+        totalAmount: (Number(bookingData.totalAmount) || 0) + extraTotal,
+        currency: 'SAR',
+        dueDate: customDueDate,
+        issueDate: customInvoiceDate,
+        channels: invoiceChannels,
+      }).catch((err) => console.error('[NotificationService] Error sending invoice notification:', err));
+    }
+
     return c.json({
       success: true,
       data: insertedInvoice,
@@ -895,6 +2813,7 @@ invoiceRoutes.post('/:bookingId/generate', requireAdminOrFinance, async (c) => {
 invoiceRoutes.get('/by-number/:number', async (c) => {
   try {
     const invoiceNumber = c.req.param('number');
+    const force = c.req.query('force') === 'true';
 
     if (!invoiceNumber) {
       return c.json({ error: 'Invoice number is required' }, 400);
@@ -912,15 +2831,15 @@ invoiceRoutes.get('/by-number/:number', async (c) => {
       pdfUrl = invoice[0]!.pdfUrl;
       const fn = pdfUrl ? pdfUrl.split('/').slice(-2).join('/') : '';
       const exists = fn ? await checkFileExistsInMinio(fn) : false;
-      if (!exists) {
+      if (!exists || force) {
         const inv = invoice[0]!;
         const [order] = await db.select().from(serviceOrders).where(eq(serviceOrders.id, inv.serviceOrderId)).limit(1);
         const [client] = order?.clientId ? await db.select().from(clients).where(eq(clients.id, order.clientId)).limit(1) : [null];
         if (order) {
           const { generateServiceOrderInvoicePDF } = await import('../utils/pdf');
-          const pdfBuffer = await generateServiceOrderInvoicePDF(inv, order, client || {}, inv.dueDate || new Date());
+          const pdfBuffer = await generateServiceOrderInvoicePDF(inv, order, client || {}, inv.dueDate || new Date(), inv.issueDate);
           pdfUrl = await uploadToMinio(`service-order-invoices/${invoiceNumber}.pdf`, pdfBuffer, 'application/pdf');
-          await db.update(serviceOrderInvoices).set({ pdfUrl }).where(eq(serviceOrderInvoices.id, inv.id));
+          await db.update(serviceOrderInvoices).set({ pdfUrl, updatedAt: new Date() }).where(eq(serviceOrderInvoices.id, inv.id));
         }
       }
     } else if (invoiceNumber.startsWith('LA-INV-')) {
@@ -931,8 +2850,22 @@ invoiceRoutes.get('/by-number/:number', async (c) => {
       const invoice = await db.select().from(muthowifInvoices).where(eq(muthowifInvoices.number, invoiceNumber)).limit(1);
       if (invoice.length === 0) return c.json({ error: 'Invoice not found' }, 404);
       pdfUrl = invoice[0]!.pdfUrl;
-    } else if (invoiceNumber.startsWith('INV-MAN-')) {
+    } else if (invoiceNumber.startsWith('INV-MAN-') || invoiceNumber.startsWith('INV-MRG-')) {
       const invoice = await db.select().from(manualInvoices).where(eq(manualInvoices.number, invoiceNumber)).limit(1);
+      if (invoice.length === 0) return c.json({ error: 'Invoice not found' }, 404);
+      pdfUrl = invoice[0]!.pdfUrl;
+      const fn = pdfUrl ? pdfUrl.split('/').slice(-2).join('/') : '';
+      const exists = fn ? await checkFileExistsInMinio(fn) : false;
+      if (!exists || !pdfUrl) {
+        try {
+          pdfUrl = await generateManualInvoicePDF(invoice[0]!);
+          await db.update(manualInvoices).set({ pdfUrl }).where(eq(manualInvoices.id, invoice[0]!.id));
+        } catch (e) {
+          console.error('Failed to regenerate manual invoice PDF:', e);
+        }
+      }
+    } else if (invoiceNumber.startsWith('INV-AR-')) {
+      const invoice = await db.select().from(agentRequestInvoices).where(eq(agentRequestInvoices.number, invoiceNumber)).limit(1);
       if (invoice.length === 0) return c.json({ error: 'Invoice not found' }, 404);
       pdfUrl = invoice[0]!.pdfUrl;
     } else {
@@ -1031,6 +2964,60 @@ invoiceRoutes.get('/:id', requireAdminOrFinance, async (c) => {
       .limit(1);
 
     if (result.length === 0) {
+      // Check in manualInvoices
+      const [manualInv] = await db
+        .select()
+        .from(manualInvoices)
+        .where(eq(manualInvoices.id, invoiceId))
+        .limit(1);
+
+      if (manualInv) {
+        const payments = await db
+          .select()
+          .from(manualInvoicePayments)
+          .where(eq(manualInvoicePayments.manualInvoiceId, manualInv.id))
+          .orderBy(manualInvoicePayments.paidAt);
+
+        const totalAmount = parseFloat(manualInv.amount || '0');
+        const paidAmount = parseFloat(manualInv.paidAmount || '0');
+        const remainingBalance = Math.max(0, totalAmount - paidAmount);
+
+        return c.json({
+          success: true,
+          data: {
+            id: manualInv.id,
+            number: manualInv.number,
+            bookingId: manualInv.id,
+            amount: manualInv.amount,
+            currency: manualInv.currency,
+            issueDate: manualInv.issueDate,
+            dueDate: manualInv.dueDate,
+            status: manualInv.status,
+            pdfUrl: manualInv.pdfUrl,
+            bookingCode: 'MANUAL',
+            clientName: manualInv.clientName,
+            clientEmail: manualInv.clientEmail || '',
+            hotelName: manualInv.title || 'Invoice Manual',
+            city: 'Manual',
+            bookingPaymentStatus: (paidAmount >= totalAmount && totalAmount > 0) ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid',
+            bookingMeta: {
+              remainingBalance,
+              payments: payments.map(p => ({
+                id: p.id,
+                method: p.method,
+                amount: parseFloat(p.amount || '0'),
+                date: p.paidAt ? new Date(p.paidAt).toISOString() : new Date().toISOString(),
+                status: p.status,
+                reference: p.referenceNumber,
+                termin: (p.meta as any)?.termin,
+                terminLabel: (p.meta as any)?.terminLabel,
+                description: (p.meta as any)?.description,
+              })),
+            },
+          },
+        });
+      }
+
       return c.json({ error: 'Invoice not found' }, 404);
     }
 
@@ -1094,6 +3081,243 @@ invoiceRoutes.post('/:invoiceId/pay', requireAdminOrFinance, async (c) => {
       .limit(1);
 
     if (invRows.length === 0 || !invRows[0]?.bookingId) {
+      // Check if this is a manual invoice
+      const [manualInv] = await db
+        .select()
+        .from(manualInvoices)
+        .where(eq(manualInvoices.id, invoiceId))
+        .limit(1);
+
+      if (manualInv) {
+        const totalAmount = parseFloat(manualInv.amount || '0');
+        const currentPaid = parseFloat(manualInv.paidAmount || '0');
+        const remainingBalance = Math.max(0, totalAmount - currentPaid);
+
+        if (remainingBalance <= 0) {
+          return c.json({ error: 'Invoice ini sudah lunas. Tidak ada sisa tagihan.' }, 400);
+        }
+
+        const [clientRow] = manualInv.clientId
+          ? await db.select().from(clients).where(eq(clients.id, manualInv.clientId)).limit(1)
+          : [null];
+
+        const result = await db.transaction(async (tx) => {
+          let depositUsed = 0;
+
+          if (method === 'deposit') {
+            if (!manualInv.clientId) {
+              throw new Error('Klien tidak terhubung untuk pemotongan saldo deposit');
+            }
+
+            const depRows = await tx
+              .select()
+              .from(clientDeposits)
+              .where(eq(clientDeposits.clientId, manualInv.clientId))
+              .limit(1);
+
+            const currentBalance = depRows.length > 0 ? parseFloat(depRows[0]!.currentBalance) : 0;
+            depositUsed = Math.min(amountNum as number, remainingBalance);
+
+            if (currentBalance < depositUsed) {
+              throw new Error(`Saldo deposit klien tidak mencukupi (Saldo: ${currentBalance.toLocaleString()} SAR, Diperlukan: ${depositUsed.toLocaleString()} SAR)`);
+            }
+
+            const newBalance = currentBalance - depositUsed;
+            const newTotalUsed = (depRows.length > 0 ? parseFloat(depRows[0]!.totalUsed) : 0) + depositUsed;
+
+            await tx
+              .update(clientDeposits)
+              .set({
+                currentBalance: newBalance.toString(),
+                totalUsed: newTotalUsed.toString(),
+                lastTransactionAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(clientDeposits.clientId, manualInv.clientId));
+
+            await tx.insert(depositTransactions).values({
+              clientId: manualInv.clientId,
+              type: 'usage',
+              amount: depositUsed.toString(),
+              balanceBefore: currentBalance.toString(),
+              balanceAfter: newBalance.toString(),
+              currency: manualInv.currency || 'SAR',
+              status: 'completed',
+              description: description || `Pembayaran Invoice ${manualInv.number}`,
+              referenceNumber: referenceNumber || `DEP-INV-${Date.now()}`,
+              processedAt: new Date(),
+            });
+          }
+
+          const effectivePayAmount = method === 'deposit' ? depositUsed : Math.min(amountNum as number, remainingBalance);
+          const newPaidTotal = currentPaid + effectivePayAmount;
+          const newRemaining = Math.max(0, totalAmount - newPaidTotal);
+          const isPaidFull = newPaidTotal >= totalAmount;
+          const newInvoiceStatus: 'draft' | 'sent' | 'paid' | 'overdue' | 'cancelled' = isPaidFull ? 'paid' : 'sent';
+
+          const existingPayments = await tx
+            .select()
+            .from(manualInvoicePayments)
+            .where(eq(manualInvoicePayments.manualInvoiceId, invoiceId));
+
+          const terminNumber = existingPayments.length + 1;
+          let terminLabel = `Termin #${terminNumber}`;
+          if (isPaidFull && terminNumber === 1) {
+            terminLabel = 'Pelunasan (Lunas Penuh)';
+          } else if (isPaidFull) {
+            terminLabel = `Termin #${terminNumber} (Pelunasan)`;
+          } else if (terminNumber === 1) {
+            terminLabel = 'Termin #1 (Uang Muka / DP)';
+          }
+
+          const receiptNumber = `RCP-MAN-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
+
+          const [paymentRecord] = await tx
+            .insert(manualInvoicePayments)
+            .values({
+              manualInvoiceId: invoiceId,
+              amount: effectivePayAmount.toString(),
+              currency: manualInv.currency || 'SAR',
+              method,
+              referenceNumber: referenceNumber || (method === 'deposit' ? `DEP-${Date.now()}` : `PAY-${Date.now()}`),
+              paidAt: new Date(),
+              status: 'completed',
+              meta: {
+                description: description || null,
+                termin: terminNumber,
+                terminLabel,
+                receiptNumber,
+              },
+            })
+            .returning();
+
+          await tx
+            .update(manualInvoices)
+            .set({
+              paidAmount: newPaidTotal.toString(),
+              status: newInvoiceStatus,
+              updatedAt: new Date(),
+            })
+            .where(eq(manualInvoices.id, invoiceId));
+
+          return {
+            payment: paymentRecord!,
+            newPaidTotal,
+            newRemaining,
+            isPaidFull,
+            effectivePayAmount,
+            terminNumber,
+            terminLabel,
+            receiptNumber,
+          };
+        });
+
+        if (body?.autoGenerateReceipt !== false) {
+          try {
+            const receiptNumber = result.receiptNumber;
+            const newReceiptData: NewManualInvoiceReceipt = {
+              manualInvoiceId: invoiceId,
+              paymentId: result.payment.id,
+              number: receiptNumber,
+              totalAmount: totalAmount.toString(),
+              paidAmount: result.effectivePayAmount.toString(),
+              balanceDue: result.newRemaining.toString(),
+              currency: manualInv.currency || 'SAR',
+              issueDate: new Date(),
+              payerName: manualInv.clientName,
+              payerEmail: manualInv.clientEmail || null,
+              payerPhone: manualInv.clientPhone || null,
+              payerAddress: manualInv.clientAddress || null,
+              pdfUrl: '',
+              meta: {
+                termin: result.terminNumber,
+                terminLabel: result.terminLabel,
+                referenceNumber: result.payment.referenceNumber,
+                paymentMethod: method,
+                description: description || null,
+              },
+            };
+
+            const pdfBuffer = await generateManualInvoiceReceiptPDF(
+              newReceiptData,
+              manualInv,
+              clientRow
+            );
+
+            const pdfUrl = await uploadToMinio(`receipts/${receiptNumber}.pdf`, pdfBuffer, 'application/pdf');
+            newReceiptData.pdfUrl = pdfUrl;
+
+            await db.insert(manualInvoiceReceipts).values(newReceiptData);
+          } catch (receiptErr) {
+            console.error('Failed to generate receipt for manual invoice in pay endpoint:', receiptErr);
+          }
+        }
+
+        // Optional payment confirmation notification
+        const manualPayChannels: ('email' | 'whatsapp')[] = [];
+        if (body?.sendEmail) manualPayChannels.push('email');
+        if (body?.sendWhatsApp) manualPayChannels.push('whatsapp');
+
+        if (manualPayChannels.length > 0) {
+          notificationService.sendPaymentConfirmation({
+            orderCode: manualInv.number,
+            orderTitle: manualInv.title || 'Invoice Manual',
+            paymentId: result.payment.referenceNumber ?? undefined,
+            amount: result.effectivePayAmount,
+            currency: manualInv.currency || 'SAR',
+            method,
+            terminLabel: result.terminLabel,
+            remainingBalance: result.newRemaining,
+            recipientName: manualInv.clientName || 'Pelanggan Musafirin',
+            recipientEmail: manualInv.clientEmail || undefined,
+            recipientPhone: manualInv.clientPhone || undefined,
+            paymentStatus: result.isPaidFull ? 'paid' : 'partial',
+            channels: manualPayChannels,
+          }).catch((err) => console.error('[NotificationService] Error in manual invoice payment confirmation:', err));
+        }
+
+        const allPayments = await db
+          .select()
+          .from(manualInvoicePayments)
+          .where(eq(manualInvoicePayments.manualInvoiceId, invoiceId))
+          .orderBy(manualInvoicePayments.paidAt);
+
+        return c.json({
+          success: true,
+          data: {
+            id: manualInv.id,
+            number: manualInv.number,
+            bookingId: manualInv.id,
+            amount: manualInv.amount,
+            currency: manualInv.currency,
+            issueDate: manualInv.issueDate,
+            dueDate: manualInv.dueDate,
+            status: result.isPaidFull ? 'paid' : 'sent',
+            pdfUrl: manualInv.pdfUrl,
+            bookingCode: 'MANUAL',
+            clientName: manualInv.clientName,
+            clientEmail: manualInv.clientEmail || '',
+            hotelName: manualInv.title || 'Invoice Manual',
+            city: 'Manual',
+            bookingPaymentStatus: result.isPaidFull ? 'paid' : 'partial',
+            bookingMeta: {
+              remainingBalance: result.newRemaining,
+              payments: allPayments.map(p => ({
+                id: p.id,
+                method: p.method,
+                amount: parseFloat(p.amount || '0'),
+                date: p.paidAt ? new Date(p.paidAt).toISOString() : new Date().toISOString(),
+                status: p.status,
+                reference: p.referenceNumber,
+                termin: (p.meta as any)?.termin,
+                terminLabel: (p.meta as any)?.terminLabel,
+                description: (p.meta as any)?.description,
+              })),
+            },
+          },
+        });
+      }
+
       return c.json({ error: 'Invoice not found or not linked to a booking' }, 404);
     }
 
@@ -1411,6 +3635,22 @@ invoiceRoutes.post('/:invoiceId/pay', requireAdminOrFinance, async (c) => {
       return detail[0]!;
     });
 
+    // Optional client payment confirmation notification (non-blocking)
+    const payChannels: ('email' | 'whatsapp')[] = [];
+    if (body?.sendEmail) payChannels.push('email');
+    if (body?.sendWhatsApp) payChannels.push('whatsapp');
+
+    if (payChannels.length > 0 && updated.bookingId) {
+      const meta = (updated.bookingMeta as Record<string, any>) || {};
+      notificationService.sendPaymentConfirmation({
+        bookingId: updated.bookingId,
+        paymentId: referenceNumber || undefined,
+        method,
+        remainingBalance: meta?.remainingBalance,
+        channels: payChannels,
+      }).catch((err) => console.error('[NotificationService] Error in payment confirmation for invoice:', err));
+    }
+
     return c.json({
       success: true,
       data: updated,
@@ -1428,6 +3668,200 @@ invoiceRoutes.post('/:invoiceId/pay', requireAdminOrFinance, async (c) => {
       );
     }
     return c.json({ error: 'Failed to record payment. Please try again or contact support.' }, 500);
+  }
+});
+
+// POST /api/invoices/:id/send-email - Manually send invoice email to client via Resend
+invoiceRoutes.post('/:id/send-email', requireAdminOrFinance, async (c) => {
+  try {
+    const idParam = c.req.param('id');
+    const invoiceId = parseInt(idParam, 10);
+    const body = await c.req.json().catch(() => ({}));
+    const invoiceNumberHint = typeof body?.invoiceNumber === 'string' ? body.invoiceNumber.trim() : '';
+
+    let resolved: {
+      bookingId?: number;
+      clientId?: number;
+      invoiceNumber: string;
+      bookingCode?: string;
+      serviceSummary?: string;
+      recipientName: string;
+      recipientEmail: string;
+      totalAmount: number;
+      currency: string;
+      dueDate: Date | string;
+      issueDate?: Date | string;
+    } | null = null;
+
+    if (invoiceNumberHint.startsWith('INV-MAN-') || invoiceNumberHint.startsWith('INV-MRG-')) {
+      const rows = await db
+        .select()
+        .from(manualInvoices)
+        .where(eq(manualInvoices.number, invoiceNumberHint))
+        .limit(1);
+      if (rows.length > 0) {
+        const inv = rows[0]!;
+        resolved = {
+          clientId: inv.clientId || undefined,
+          invoiceNumber: inv.number,
+          serviceSummary: inv.title || 'Invoice Layanan Musafirin',
+          recipientName: inv.clientName || 'Pelanggan',
+          recipientEmail: inv.clientEmail || '',
+          totalAmount: parseFloat(inv.amount || '0') || 0,
+          currency: inv.currency || 'SAR',
+          dueDate: inv.dueDate,
+          issueDate: inv.issueDate,
+        };
+      }
+    }
+
+    if (!resolved && !isNaN(invoiceId)) {
+      const rows = await db
+        .select({
+          id: invoices.id,
+          number: invoices.number,
+          bookingId: invoices.bookingId,
+          amount: invoices.amount,
+          currency: invoices.currency,
+          issueDate: invoices.issueDate,
+          dueDate: invoices.dueDate,
+          bookingCode: bookings.code,
+          hotelName: bookings.hotelName,
+          city: bookings.city,
+          clientId: clients.id,
+          clientName: clients.name,
+          clientEmail: clients.email,
+        })
+        .from(invoices)
+        .leftJoin(bookings, eq(invoices.bookingId, bookings.id))
+        .leftJoin(clients, eq(bookings.clientId, clients.id))
+        .where(eq(invoices.id, invoiceId))
+        .limit(1);
+
+      if (rows.length > 0 && (!invoiceNumberHint || rows[0]!.number === invoiceNumberHint)) {
+        const inv = rows[0]!;
+        resolved = {
+          bookingId: inv.bookingId || undefined,
+          clientId: inv.clientId || undefined,
+          invoiceNumber: inv.number,
+          bookingCode: inv.bookingCode || undefined,
+          serviceSummary: inv.hotelName ? `${inv.hotelName}${inv.city ? ` (${inv.city})` : ''}` : undefined,
+          recipientName: inv.clientName || 'Pelanggan',
+          recipientEmail: inv.clientEmail || '',
+          totalAmount: parseFloat(inv.amount || '0') || 0,
+          currency: inv.currency || 'SAR',
+          dueDate: inv.dueDate,
+          issueDate: inv.issueDate,
+        };
+      }
+    }
+
+    if (!resolved && invoiceNumberHint.startsWith('INV-SO-')) {
+      const rows = await db
+        .select({
+          number: serviceOrderInvoices.number,
+          amount: serviceOrderInvoices.amount,
+          currency: serviceOrderInvoices.currency,
+          issueDate: serviceOrderInvoices.issueDate,
+          dueDate: serviceOrderInvoices.dueDate,
+          orderNumber: serviceOrders.number,
+          productType: serviceOrders.productType,
+          clientId: clients.id,
+          clientName: clients.name,
+          clientEmail: clients.email,
+        })
+        .from(serviceOrderInvoices)
+        .leftJoin(serviceOrders, eq(serviceOrderInvoices.serviceOrderId, serviceOrders.id))
+        .leftJoin(clients, eq(serviceOrders.clientId, clients.id))
+        .where(eq(serviceOrderInvoices.number, invoiceNumberHint))
+        .limit(1);
+      if (rows.length > 0) {
+        const inv = rows[0]!;
+        resolved = {
+          clientId: inv.clientId || undefined,
+          invoiceNumber: inv.number,
+          bookingCode: inv.orderNumber || undefined,
+          serviceSummary: inv.productType === 'visa_siskopatuh' ? 'Visa Umrah & SISKOPATUH' : inv.productType === 'siskopatuh' ? 'SISKOPATUH' : 'Visa Umrah',
+          recipientName: inv.clientName || 'Pelanggan',
+          recipientEmail: inv.clientEmail || '',
+          totalAmount: parseFloat(inv.amount || '0') || 0,
+          currency: inv.currency || 'USD',
+          dueDate: inv.dueDate,
+          issueDate: inv.issueDate,
+        };
+      }
+    }
+
+    if (!resolved && !isNaN(invoiceId)) {
+      const manRows = await db.select().from(manualInvoices).where(eq(manualInvoices.id, invoiceId)).limit(1);
+      if (manRows.length > 0) {
+        const inv = manRows[0]!;
+        resolved = {
+          clientId: inv.clientId || undefined,
+          invoiceNumber: inv.number,
+          serviceSummary: inv.title || 'Invoice Layanan Musafirin',
+          recipientName: inv.clientName || 'Pelanggan',
+          recipientEmail: inv.clientEmail || '',
+          totalAmount: parseFloat(inv.amount || '0') || 0,
+          currency: inv.currency || 'SAR',
+          dueDate: inv.dueDate,
+          issueDate: inv.issueDate,
+        };
+      }
+    }
+
+    if (!resolved) {
+      return c.json({ error: 'Invoice tidak ditemukan' }, 404);
+    }
+
+    const overrideEmail = typeof body?.email === 'string' && body.email.trim() ? body.email.trim() : resolved.recipientEmail;
+    if (!overrideEmail || !overrideEmail.includes('@')) {
+      return c.json({ error: 'Alamat email klien belum diisi atau tidak valid' }, 400);
+    }
+
+    // Optionally persist updated email to client / manual invoice record
+    if (body?.updateClientEmail && overrideEmail !== resolved.recipientEmail) {
+      try {
+        if (resolved.clientId) {
+          await db.update(clients).set({ email: overrideEmail, updatedAt: new Date() }).where(eq(clients.id, resolved.clientId));
+        }
+        if (resolved.invoiceNumber.startsWith('INV-MAN-') || resolved.invoiceNumber.startsWith('INV-MRG-')) {
+          await db.update(manualInvoices).set({ clientEmail: overrideEmail, updatedAt: new Date() }).where(eq(manualInvoices.number, resolved.invoiceNumber));
+        }
+      } catch (updateErr) {
+        console.warn('[Invoice SendEmail] Could not persist client email update:', updateErr);
+      }
+    }
+
+    const dispatch = await notificationService.sendInvoice({
+      bookingId: resolved.bookingId,
+      clientId: resolved.clientId,
+      invoiceNumber: resolved.invoiceNumber,
+      bookingCode: resolved.bookingCode,
+      serviceSummary: resolved.serviceSummary,
+      recipientName: resolved.recipientName,
+      recipientEmail: overrideEmail,
+      totalAmount: resolved.totalAmount,
+      currency: resolved.currency,
+      dueDate: resolved.dueDate,
+      issueDate: resolved.issueDate,
+      channels: ['email'],
+      forceResend: true,
+    });
+
+    const emailResult = dispatch.results.find((r) => r.channel === 'email');
+    if (!emailResult || emailResult.status !== 'sent') {
+      return c.json({ error: emailResult?.errorMessage || 'Gagal mengirim email invoice' }, 500);
+    }
+
+    return c.json({
+      success: true,
+      message: `Email invoice berhasil dikirim ke ${overrideEmail}`,
+      data: emailResult,
+    });
+  } catch (error: any) {
+    console.error('Error sending invoice email:', error);
+    return c.json({ error: error?.message || 'Gagal mengirim email invoice' }, 500);
   }
 });
 

@@ -1,8 +1,40 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, API_ENDPOINTS } from '../api';
 
-export type ProductType = 'visa_umrah' | 'siskopatuh';
+export type ProductType = 'visa_umrah' | 'siskopatuh' | 'visa_siskopatuh';
 export type ServiceOrderStatus = 'draft' | 'submitted' | 'paid' | 'cancelled';
+
+export function formatServiceProductLabel(productType?: string | null): string {
+  switch (productType) {
+    case 'visa_siskopatuh':
+      return 'Visa Umrah + SISKOPATUH';
+    case 'visa_umrah':
+      return 'Visa Umrah';
+    case 'siskopatuh':
+      return 'SISKOPATUH';
+    default:
+      return productType ? productType.replace(/_/g, ' ') : '-';
+  }
+}
+
+export interface ServiceOrderBundleItem {
+  productType: 'visa_umrah' | 'siskopatuh' | 'brn';
+  name: string;
+  description?: string;
+  pax: number;
+  unitPriceUSD: number;
+  lineTotalUSD: number;
+}
+
+export interface ServiceOrderBrnMeta {
+  enabled: boolean;
+  pricePerNightSAR: number;
+  nights: number;
+  perPaxSAR: number;
+  totalSAR: number;
+  perPaxUSD: number;
+  totalUSD: number;
+}
 
 export interface ServiceOrderListItem {
   id: number;
@@ -37,6 +69,8 @@ export type VisaMeta = {
   };
   jamaah?: Array<{ name: string; passportNo: string; gender: string }>;
   googleDriveLink?: string;
+  bundleItems?: ServiceOrderBundleItem[];
+  brn?: ServiceOrderBrnMeta;
 };
 
 export interface CreateServiceOrderData {
@@ -185,10 +219,12 @@ export function useUpsertChecklist(id: string | number) {
 export function useGenerateServiceOrderInvoice() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ serviceOrderId, customDueDate, customInvoiceDate }: { 
+    mutationFn: async ({ serviceOrderId, customDueDate, customInvoiceDate, sendEmail, sendWhatsApp }: { 
       serviceOrderId: string | number; 
       customDueDate: string; 
       customInvoiceDate?: string; 
+      sendEmail?: boolean;
+      sendWhatsApp?: boolean;
     }) => {
       const response = await apiClient.post<{
         success: boolean;
@@ -197,7 +233,9 @@ export function useGenerateServiceOrderInvoice() {
         downloadUrl: string;
       }>(API_ENDPOINTS.SERVICE_ORDER_GENERATE_INVOICE(serviceOrderId), {
         customDueDate,
-        customInvoiceDate
+        customInvoiceDate,
+        sendEmail,
+        sendWhatsApp,
       });
       
       // Auto-download the PDF if invoice number is available
@@ -252,10 +290,12 @@ export function useServiceOrderInvoice(serviceOrderId: string | number) {
 export function useRegenerateServiceOrderInvoice() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ serviceOrderId, customDueDate, customInvoiceDate }: { 
+    mutationFn: async ({ serviceOrderId, customDueDate, customInvoiceDate, sendEmail, sendWhatsApp }: { 
       serviceOrderId: string | number; 
       customDueDate: string; 
       customInvoiceDate?: string; 
+      sendEmail?: boolean;
+      sendWhatsApp?: boolean;
     }) => {
       const response = await apiClient.post<{
         success: boolean;
@@ -264,7 +304,9 @@ export function useRegenerateServiceOrderInvoice() {
         downloadUrl: string;
       }>(API_ENDPOINTS.SERVICE_ORDER_REGENERATE_INVOICE(serviceOrderId), {
         customDueDate,
-        customInvoiceDate
+        customInvoiceDate,
+        sendEmail,
+        sendWhatsApp,
       });
       
       // Auto-download the PDF if invoice number is available
@@ -376,6 +418,8 @@ export interface PayServiceOrderData {
   referenceNumber?: string;
   description?: string;
   autoGenerateReceipt?: boolean;
+  sendEmail?: boolean;
+  sendWhatsApp?: boolean;
 }
 
 // Get billing, payment records, and receipts for service order
@@ -408,6 +452,8 @@ export function usePayServiceOrder() {
         referenceNumber: data.referenceNumber,
         description: data.description,
         autoGenerateReceipt: data.autoGenerateReceipt !== false,
+        sendEmail: data.sendEmail,
+        sendWhatsApp: data.sendWhatsApp,
       });
       return response.data;
     },
